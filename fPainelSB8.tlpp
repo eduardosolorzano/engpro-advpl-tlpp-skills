@@ -1,0 +1,539 @@
+#include "tlpp-core.th"
+#include "totvs.ch"
+
+Static __oModalDialog := Nil as Object
+Static __oWebEngine   := Nil as Object
+Static __oWebChannel  := Nil as Object
+
+/*/{Protheus.doc} fPainelSB8
+Exibe painel HTML (via TWebEngine) com lotes da tabela SB8 próximos do vencimento para os itens informados.
+@type user function
+@author Sigfrido Eduardo Solorzano Rodriguez
+@since 30/03/2026
+@version 12.1.2410
+@param aColsTrb, array, Linhas da grade (aCols) contendo os itens a validar na SB8
+@return logical, .T. para continuar o cadastro/operação; .F. para cancelar
+@example
+    Local lContinua := U_fPainelSB8(aCols) as Logical
+@obs
+    Parâmetros SX6 utilizados:
+    - MV_X_TBLINK : Duração da animação CSS de alerta piscante (padrão: "3s")
+    Rotinas suportadas para detecção de colunas em aHeader:
+    - MATA185 / MATA241 / MATA261 (campos D3_COD, D3_LOCAL, D3_LOTECTL)
+    - Demais rotinas, ex.: MATA410 (campos C6_PRODUTO, C6_LOCAL, C6_LOTECTL)
+@history 10/12/2026, Especialista AdvPL/TLPP, Modernização de AdvPL (.prw) para TL++ (.tlpp) com FWExecStatement, tipagem estática, Try-Catch, FWLogMsg, HTML5 válido e remoção de SQL Injection / Privates.
+/*/
+User Function fPainelSB8(aColsTrb as Array) as Logical
+    Local lContinue   := .T. as Logical
+    Local oModal      := Nil as Object
+    Local oWebChannel := Nil as Object
+    Local oBtnConfirm := Nil as Object
+    Local oBtnCancel  := Nil as Object
+    Local oError      := Nil as Object
+
+    Try
+        oWebChannel := TWebChannel():New()
+        oModal      := MSDialog():New(180, 180, 770, 1170, "Painel", , , , , , , , , .T.)
+
+        DEFINE SBUTTON oBtnConfirm FROM 278, 370 TYPE 01 OF oModal ENABLE ACTION (lContinue := .T., oModal:End())
+        DEFINE SBUTTON oBtnCancel  FROM 278, 407 TYPE 02 OF oModal ENABLE ACTION (lContinue := .F., oModal:End())
+
+        __oModalDialog := oModal
+        __oWebChannel  := oWebChannel
+        __oWebEngine   := Nil
+
+        lContinue := U_fAtualizaHTML(.F., aColsTrb, .F.)
+
+        // Ativa o modal apenas quando o painel web foi efetivamente renderizado (há lotes críticos)
+        If ValType(__oWebEngine) == "O" .And. !IsBlind()
+            oModal:Activate()
+        EndIf
+    Catch oError
+        FWLogMsg("ERROR", , "FPAINELSB8", FunName(), , "01", "Erro ao exibir painel SB8: " + AllTrim(cValToChar(oError:Description)), 0, 0, {})
+        lContinue := .F.
+    EndTry
+
+    If ValType(__oWebEngine) == "O"
+        FreeObj(__oWebEngine)
+    EndIf
+    __oWebEngine := Nil
+
+    If ValType(oWebChannel) == "O"
+        FreeObj(oWebChannel)
+    EndIf
+    __oWebChannel := Nil
+
+    If ValType(oModal) == "O"
+        FreeObj(oModal)
+    EndIf
+    __oModalDialog := Nil
+Return lContinue
+
+/*/{Protheus.doc} fAtualizaHTML
+Consulta os saldos e datas de validade dos lotes na SB8, gera o HTML do painel e valida prazos críticos (<= 30 dias).
+@type user function
+@author Sigfrido Eduardo Solorzano Rodriguez
+@since 30/03/2026
+@version 12.1.2410
+@param lRefreshPainel, logical, Indica se o componente TWebEngine deve ser recriado antes de renderizar
+@param aColsTrb, array, Linhas da grade (aCols) com os itens a consultar
+@param [lCheck], logical, Quando .T., apenas verifica os lotes e gera o HTML sem exibir tela ou confirmação
+@return logical, .T. se não houver lotes críticos ou se o usuário confirmar continuar; .F. caso contrário
+@example
+    Local lOk := U_fAtualizaHTML(.F., aCols, .T.) as Logical
+@table SB8, SB1
+/*/
+User Function fAtualizaHTML(lRefreshPainel as Logical, aColsTrb as Array, lCheck as Logical) as Logical
+    Local aArea          := FWGetArea() as Array
+    Local cPasta         := "\x_web\" as Character
+    Local cHtmlFile      := cPasta + "PainelSB8Web.html" as Character
+    Local cTimerBlinker  := AllTrim(SuperGetMV("MV_X_TBLINK", .F., "3s")) as Character
+    Local aColPositions  := {} as Array
+    Local nPosCod        := 0 as Numeric
+    Local nPosLocal      := 0 as Numeric
+    Local nPosLoteCtl    := 0 as Numeric
+    Local nPosDeleted    := 0 as Numeric
+    Local oStatement     := Nil as Object
+    Local cAliasQry      := "" as Character
+    Local cHtmlContent   := "" as Character
+    Local cRowHtml       := "" as Character
+    Local lOdd           := .T. as Logical
+    Local lNoCriticalLot := .T. as Logical
+    Local nItem          := 0 as Numeric
+    Local nTotalItems    := 0 as Numeric
+    Local dCurrentDate   := Date() as Date
+    Local dValidDate     := CToD("") as Date
+    Local nDaysToExpire  := 0 as Numeric
+    Local cBranchSB8     := FWxFilial("SB8") as Character
+    Local cBranchSB1     := FWxFilial("SB1") as Character
+    Local cProduct       := "" as Character
+    Local cWarehouse     := "" as Character
+    Local cLotNumber     := "" as Character
+    Local oError         := Nil as Object
+
+    If Empty(cTimerBlinker)
+        cTimerBlinker := "3s"
+    EndIf
+
+    If ValType(aColsTrb) <> "A" .Or. Empty(aColsTrb)
+        FWRestArea(aArea)
+        Return .T.
+    EndIf
+
+    aColPositions := GetGridColumnPositions()
+    nPosCod       := aColPositions[1]
+    nPosLocal     := aColPositions[2]
+    nPosLoteCtl   := aColPositions[3]
+    nPosDeleted   := aColPositions[4]
+
+    If nPosCod == 0 .Or. nPosLocal == 0 .Or. nPosLoteCtl == 0 .Or. nPosDeleted == 0
+        FWLogMsg("WARN", , "FPAINELSB8", FunName(), , "01", "Colunas obrigatorias (produto, armazem ou lote) nao localizadas em aHeader.", 0, 0, {})
+        FWRestArea(aArea)
+        Return .T.
+    EndIf
+
+    cHtmlContent := BuildHtmlHeader(cTimerBlinker)
+
+    Try
+        oStatement  := BuildLotBalanceStatement()
+        nTotalItems := Len(aColsTrb)
+
+        For nItem := 1 To nTotalItems
+            If Len(aColsTrb[nItem]) < nPosDeleted
+                Loop
+            EndIf
+
+            If aColsTrb[nItem][nPosDeleted]
+                Loop
+            EndIf
+
+            cLotNumber := AllTrim(cValToChar(aColsTrb[nItem][nPosLoteCtl]))
+            If Empty(cLotNumber)
+                Loop
+            EndIf
+
+            cProduct   := AllTrim(cValToChar(aColsTrb[nItem][nPosCod]))
+            cWarehouse := AllTrim(cValToChar(aColsTrb[nItem][nPosLocal]))
+
+            oStatement:SetString(1, " ")
+            oStatement:SetString(2, cBranchSB1)
+            oStatement:SetString(3, " ")
+            oStatement:SetString(4, cBranchSB8)
+            oStatement:SetString(5, cProduct)
+            oStatement:SetString(6, cWarehouse)
+            oStatement:SetString(7, cLotNumber)
+
+            cAliasQry := oStatement:OpenAlias(GetNextAlias())
+
+            If !(cAliasQry)->(Eof())
+                dValidDate := SToD((cAliasQry)->B8_DTVALID)
+
+                If Empty(dValidDate)
+                    nDaysToExpire := 999999
+                Else
+                    nDaysToExpire := dValidDate - dCurrentDate
+                EndIf
+
+                cRowHtml := BuildHtmlTableRow( ;
+                    AllTrim((cAliasQry)->B8_PRODUTO), ;
+                    AllTrim((cAliasQry)->B8_LOCAL), ;
+                    (cAliasQry)->B8_SALDO, ;
+                    nDaysToExpire, ;
+                    AllTrim((cAliasQry)->B1_DESC), ;
+                    AllTrim((cAliasQry)->B8_LOTECTL), ;
+                    dValidDate, ;
+                    dCurrentDate, ;
+                    @lOdd, ;
+                    @lNoCriticalLot ;
+                )
+
+                cHtmlContent += cRowHtml
+            EndIf
+
+            If Select(cAliasQry) > 0
+                (cAliasQry)->(DbCloseArea())
+            EndIf
+        Next nItem
+    Catch oError
+        FWLogMsg("ERROR", , "FPAINELSB8", FunName(), , "01", "Erro ao consultar saldos por lote (SB8): " + AllTrim(cValToChar(oError:Description)), 0, 0, {})
+        If !Empty(cAliasQry) .And. Select(cAliasQry) > 0
+            (cAliasQry)->(DbCloseArea())
+        EndIf
+    EndTry
+
+    If ValType(oStatement) == "O"
+        oStatement:Destroy()
+        oStatement := Nil
+    EndIf
+
+    cHtmlContent += BuildHtmlFooter()
+
+    PersistHtmlFile(cPasta, cHtmlFile, cHtmlContent)
+
+    FWRestArea(aArea)
+
+    If !lNoCriticalLot .And. !lCheck
+        RenderWebPanel(lRefreshPainel, cHtmlContent, cPasta, cHtmlFile)
+
+        If !IsBlind()
+            If MsgYesNo("Continuar o cadastro dos itens com prazos críticos (20 ou 30 dias de vencimento)?", "Sim ou Não")
+                lNoCriticalLot := .T.
+            Else
+                lNoCriticalLot := .F.
+            EndIf
+        EndIf
+    EndIf
+Return lNoCriticalLot
+
+/*/{Protheus.doc} RenderWebPanel
+Instancia (ou recria) o componente TWebEngine na dialog modal e carrega o conteúdo HTML gerado.
+@type function
+@author Jorge Alberto / Daniel Atilio (Modernizado para TL++)
+@since 30/06/2021
+@param lRefreshPainel, logical, Quando .T., libera a instância anterior do TWebEngine antes de recriar
+@param cHtmlContent, character, Conteúdo HTML já montado em memória
+@param cPasta, character, Diretório auxiliar do arquivo HTML
+@param cHtmlFile, character, Caminho completo do arquivo HTML de fallback
+@return nil, Sem retorno
+/*/
+Static Function RenderWebPanel(lRefreshPainel as Logical, cHtmlContent as Character, cPasta as Character, cHtmlFile as Character)
+    Local nPort      := 0 as Numeric
+    Local nWidth     := 497 as Numeric
+    Local nHeight    := 277 as Numeric
+    Local cHtmlToUse := cHtmlContent as Character
+
+    If ValType(__oModalDialog) <> "O" .Or. ValType(__oWebChannel) <> "O"
+        FWLogMsg("WARN", , "FPAINELSB8", FunName(), , "01", "Dialog modal ou TWebChannel nao inicializados para renderizacao do painel.", 0, 0, {})
+        Return Nil
+    EndIf
+
+    If lRefreshPainel .And. ValType(__oWebEngine) == "O"
+        FreeObj(__oWebEngine)
+        __oWebEngine := Nil
+    EndIf
+
+    If Empty(cHtmlToUse)
+        If !ExistDir(cPasta)
+            MakeDir(cPasta)
+        EndIf
+
+        If File(cHtmlFile)
+            cHtmlToUse := MemoRead(cHtmlFile)
+        Else
+            cHtmlToUse := ToUtf8Safe("<h1>Arquivo não encontrado!</h1>")
+        EndIf
+    Else
+        cHtmlToUse := ToUtf8Safe(cHtmlToUse)
+    EndIf
+
+    nPort := __oWebChannel:Connect()
+
+    __oWebEngine := TWebEngine():New(__oModalDialog, 0, 0, nWidth, nHeight, , nPort)
+    __oWebEngine:SetHtml(cHtmlToUse)
+Return Nil
+
+/*/{Protheus.doc} GetGridColumnPositions
+Identifica no array aHeader da rotina chamadora as posições de Produto, Armazém, Lote e marcação de exclusão.
+@type function
+@author Especialista AdvPL/TLPP
+@since 10/12/2026
+@return array, Array com 4 posições: {nPosCod, nPosLocal, nPosLoteCtl, nPosDeleted}
+/*/
+Static Function GetGridColumnPositions() as Array
+    Local cCallerRoutine := AllTrim(Upper(FunName())) as Character
+    Local nPosCod        := 0 as Numeric
+    Local nPosLocal      := 0 as Numeric
+    Local nPosLoteCtl    := 0 as Numeric
+    Local nPosDeleted    := 0 as Numeric
+
+    If Type("aHeader") <> "A" .Or. Empty(aHeader)
+        Return {0, 0, 0, 0}
+    EndIf
+
+    nPosDeleted := Len(aHeader) + 1
+
+    If cCallerRoutine $ "MATA185/MATA241/MATA261/"
+        nPosCod     := AScan(aHeader, {|aCol| AllTrim(Upper(aCol[2])) == "D3_COD"})
+        nPosLocal   := AScan(aHeader, {|aCol| AllTrim(Upper(aCol[2])) == "D3_LOCAL"})
+        nPosLoteCtl := AScan(aHeader, {|aCol| AllTrim(Upper(aCol[2])) == "D3_LOTECTL"})
+    Else
+        nPosCod     := AScan(aHeader, {|aCol| AllTrim(Upper(aCol[2])) == "C6_PRODUTO"})
+        nPosLocal   := AScan(aHeader, {|aCol| AllTrim(Upper(aCol[2])) == "C6_LOCAL"})
+        nPosLoteCtl := AScan(aHeader, {|aCol| AllTrim(Upper(aCol[2])) == "C6_LOTECTL"})
+    EndIf
+Return {nPosCod, nPosLocal, nPosLoteCtl, nPosDeleted}
+
+/*/{Protheus.doc} BuildLotBalanceStatement
+Prepara a consulta SQL parametrizada (cross-database) de saldo e validade de lotes na SB8 com descrição da SB1.
+@type function
+@author Especialista AdvPL/TLPP
+@since 10/12/2026
+@return object, Instância configurada de FWExecStatement pronta para bind de parâmetros
+@table SB8, SB1
+/*/
+Static Function BuildLotBalanceStatement() as Object
+    Local cQuery     := "" as Character
+    Local oStatement := Nil as Object
+
+    cQuery := "SELECT SB8.B8_FILIAL, "
+    cQuery += "       SB8.B8_PRODUTO, "
+    cQuery += "       SB8.B8_LOCAL, "
+    cQuery += "       SB8.B8_SALDO, "
+    cQuery += "       SB8.B8_LOTECTL, "
+    cQuery += "       SB8.B8_DTVALID, "
+    cQuery += "       SB1.B1_DESC "
+    cQuery += "FROM " + RetSQLName("SB8") + " SB8 "
+    cQuery += "INNER JOIN " + RetSQLName("SB1") + " SB1 "
+    cQuery += "   ON SB1.D_E_L_E_T_ = ? "
+    cQuery += "  AND SB1.B1_FILIAL = ? "
+    cQuery += "  AND SB1.B1_COD = SB8.B8_PRODUTO "
+    cQuery += "WHERE SB8.D_E_L_E_T_ = ? "
+    cQuery += "  AND SB8.B8_FILIAL = ? "
+    cQuery += "  AND SB8.B8_PRODUTO = ? "
+    cQuery += "  AND SB8.B8_LOCAL = ? "
+    cQuery += "  AND SB8.B8_LOTECTL = ? "
+    cQuery += "  AND SB8.B8_SALDO > 0 "
+    cQuery += "ORDER BY SB8.B8_DTVALID "
+
+    oStatement := FWExecStatement():New(ChangeQuery(cQuery))
+Return oStatement
+
+/*/{Protheus.doc} BuildHtmlHeader
+Monta o cabeçalho HTML5, estilos CSS e abertura da tabela de vencimento de produtos.
+@type function
+@author Especialista AdvPL/TLPP
+@since 10/12/2026
+@param cTimerBlinker, character, Duração da animação CSS blinker (ex.: "3s")
+@return character, Trecho inicial do documento HTML
+/*/
+Static Function BuildHtmlHeader(cTimerBlinker as Character) as Character
+    Local cLineBreak := Chr(13) + Chr(10) as Character
+    Local cHtml      := "" as Character
+
+    cHtml += '<!DOCTYPE html>' + cLineBreak
+    cHtml += '<html>' + cLineBreak
+    cHtml += '<head>' + cLineBreak
+    cHtml += '<meta charset="UTF-8"/>' + cLineBreak
+    cHtml += '<style>' + cLineBreak
+    cHtml += 'body {background-color: #121212; color: #e0e0e0;}' + cLineBreak
+    cHtml += 'table {border: medium solid #6495ed; border-collapse: collapse; width: 100%;}' + cLineBreak
+    cHtml += 'th {font-family: monospace; border: thin solid #6495ed; padding: 5px; background-color: #333333; color: #ffffff; text-align: left;}' + cLineBreak
+    cHtml += 'td {font-family: sans-serif; border: thin solid #6495ed; padding: 5px; text-align: center;}' + cLineBreak
+    cHtml += 'tr {background-color: #242424;}' + cLineBreak
+    cHtml += 'tr.odd {background-color: #1e1e1e;}' + cLineBreak
+    cHtml += 'tr.blink {animation: blinker ' + EscapeHtml(cTimerBlinker) + ' linear infinite;}' + cLineBreak
+    cHtml += 'tr.blink-yellow {background-color: #cebb0d; color: #000000; animation: blinker ' + EscapeHtml(cTimerBlinker) + ' linear infinite;}' + cLineBreak
+    cHtml += '@keyframes blinker {50% {opacity: 0;}}' + cLineBreak
+    cHtml += 'img {padding: 5px; border: solid; border-color: #dddddd #aaaaaa #aaaaaa #dddddd; border-width: 1px 2px 2px 1px; background-color: white;}' + cLineBreak
+    cHtml += '</style>' + cLineBreak
+    cHtml += '</head>' + cLineBreak
+    cHtml += '<body>' + cLineBreak
+    cHtml += '<table>' + cLineBreak
+    cHtml += '<tr><th colspan="8" style="text-align: center;"><pre><code>Vencimento dos Produtos</code></pre></th></tr>' + cLineBreak
+    cHtml += '<tr><th>Produto</th><th>Armazem</th><th>Saldo Lote</th><th>DiasVencimento</th><th>Descricao</th><th>Lote</th><th>Dt Validade</th><th>Dt Atual</th></tr>' + cLineBreak
+Return cHtml
+
+/*/{Protheus.doc} BuildHtmlTableRow
+Monta uma linha HTML (<tr>) para o lote consultado e atualiza os sinalizadores de zebrado e prazo crítico.
+@type function
+@author Especialista AdvPL/TLPP
+@since 10/12/2026
+@param cProduct, character, Código do produto (B8_PRODUTO)
+@param cWarehouse, character, Código do armazém (B8_LOCAL)
+@param nBalance, numeric, Saldo do lote (B8_SALDO)
+@param nDaysToExpire, numeric, Quantidade de dias até o vencimento
+@param cDescription, character, Descrição do produto (B1_DESC)
+@param cLotNumber, character, Número do lote (B8_LOTECTL)
+@param dValidDate, date, Data de validade do lote
+@param dCurrentDate, date, Data atual de referência
+@param lOdd, logical, Alternador de cor de linha (passado por referência)
+@param lNoCriticalLot, logical, Flag de ausência de lote crítico (passado por referência)
+@return character, String HTML correspondente à linha <tr>...</tr>
+/*/
+Static Function BuildHtmlTableRow( ;
+    cProduct       as Character, ;
+    cWarehouse     as Character, ;
+    nBalance       as Numeric, ;
+    nDaysToExpire  as Numeric, ;
+    cDescription   as Character, ;
+    cLotNumber     as Character, ;
+    dValidDate     as Date, ;
+    dCurrentDate   as Date, ;
+    lOdd           as Logical, ;
+    lNoCriticalLot as Logical ;
+) as Character
+    Local cLineBreak  := Chr(13) + Chr(10) as Character
+    Local cRowOpenTag := "" as Character
+    Local cValidText  := "" as Character
+    Local cDaysText   := "" as Character
+    Local cRowHtml    := "" as Character
+
+    If Empty(dValidDate)
+        cValidText := "-"
+        cDaysText  := "-"
+    Else
+        cValidText := DToC(dValidDate)
+        cDaysText  := cValToChar(nDaysToExpire)
+    EndIf
+
+    If nDaysToExpire <= 20
+        cRowOpenTag    := '<tr class="blink" style="background-color: #ffcccc; color: #000000;">'
+        lNoCriticalLot := .F.
+    ElseIf nDaysToExpire > 20 .And. nDaysToExpire <= 30
+        cRowOpenTag    := '<tr class="blink" style="background-color: #ffcccc; color: #000000;">'
+        lNoCriticalLot := .F.
+    Else
+        If lOdd
+            cRowOpenTag := '<tr class="odd">'
+        Else
+            cRowOpenTag := '<tr>'
+        EndIf
+    EndIf
+
+    lOdd := !lOdd
+
+    cRowHtml := cRowOpenTag
+    cRowHtml += '<td>' + EscapeHtml(cProduct) + '</td>'
+    cRowHtml += '<td>' + EscapeHtml(cWarehouse) + '</td>'
+    cRowHtml += '<td>' + EscapeHtml(cValToChar(nBalance)) + '</td>'
+    cRowHtml += '<td>' + EscapeHtml(cDaysText) + '</td>'
+    cRowHtml += '<td>' + EscapeHtml(cDescription) + '</td>'
+    cRowHtml += '<td>' + EscapeHtml(cLotNumber) + '</td>'
+    cRowHtml += '<td>' + EscapeHtml(cValidText) + '</td>'
+    cRowHtml += '<td>' + EscapeHtml(DToC(dCurrentDate)) + '</td>'
+    cRowHtml += '</tr>' + cLineBreak
+Return cRowHtml
+
+/*/{Protheus.doc} BuildHtmlFooter
+Monta o fechamento do documento HTML5.
+@type function
+@author Especialista AdvPL/TLPP
+@since 10/12/2026
+@return character, Trecho final do documento HTML
+/*/
+Static Function BuildHtmlFooter() as Character
+    Local cLineBreak := Chr(13) + Chr(10) as Character
+Return '</table>' + cLineBreak + '</body>' + cLineBreak + '</html>' + cLineBreak
+
+/*/{Protheus.doc} PersistHtmlFile
+Grava o documento HTML em disco em UTF-8 usando FWFileWriter sem encerrar a sessão em caso de falha de E/S.
+@type function
+@author Especialista AdvPL/TLPP
+@since 10/12/2026
+@param cPasta, character, Diretório de destino (ex.: "\x_web\")
+@param cHtmlFile, character, Caminho completo do arquivo HTML
+@param cHtmlContent, character, Conteúdo HTML a ser persistido
+@return logical, .T. se gravado com sucesso; .F. em caso de falha registrada em log
+/*/
+Static Function PersistHtmlFile(cPasta as Character, cHtmlFile as Character, cHtmlContent as Character) as Logical
+    Local oFileWriter := Nil as Object
+    Local lSaved      := .F. as Logical
+    Local cUtf8Text   := "" as Character
+    Local cErrorMsg   := "" as Character
+    Local oError      := Nil as Object
+
+    Try
+        If !ExistDir(cPasta)
+            MakeDir(cPasta)
+        EndIf
+
+        If File(cHtmlFile)
+            FErase(cHtmlFile)
+        EndIf
+
+        cUtf8Text := ToUtf8Safe(cHtmlContent)
+
+        oFileWriter := FWFileWriter():New(cHtmlFile, .T.)
+        If oFileWriter:Create()
+            oFileWriter:Write(cUtf8Text)
+            oFileWriter:Close()
+            lSaved := .T.
+        Else
+            cErrorMsg := AllTrim(cValToChar(oFileWriter:Error():Message))
+            FWLogMsg("ERROR", , "FPAINELSB8", FunName(), , "01", "Nao foi possivel criar o arquivo HTML '" + cHtmlFile + "': " + cErrorMsg, 0, 0, {})
+        EndIf
+    Catch oError
+        FWLogMsg("ERROR", , "FPAINELSB8", FunName(), , "01", "Excecao ao gravar arquivo HTML '" + cHtmlFile + "': " + AllTrim(cValToChar(oError:Description)), 0, 0, {})
+    EndTry
+
+    If ValType(oFileWriter) == "O"
+        FreeObj(oFileWriter)
+    EndIf
+Return lSaved
+
+/*/{Protheus.doc} EscapeHtml
+Escapa caracteres reservados de HTML para evitar quebra de marcação na tabela.
+@type function
+@author Especialista AdvPL/TLPP
+@since 10/12/2026
+@param cInput, character, Texto original
+@return character, Texto seguro para inserção em células HTML
+/*/
+Static Function EscapeHtml(cInput as Character) as Character
+    Local cSafe := cInput as Character
+
+    cSafe := StrTran(cSafe, "&", "&amp;")
+    cSafe := StrTran(cSafe, "<", "&lt;")
+    cSafe := StrTran(cSafe, ">", "&gt;")
+    cSafe := StrTran(cSafe, '"', "&quot;")
+Return cSafe
+
+/*/{Protheus.doc} ToUtf8Safe
+Converte com segurança uma string CP-1252 para UTF-8, preservando o texto original caso a conversão retorne Nil.
+@type function
+@author Especialista AdvPL/TLPP
+@since 10/12/2026
+@param cInput, character, Texto em CP-1252
+@return character, Texto codificado em UTF-8
+/*/
+Static Function ToUtf8Safe(cInput as Character) as Character
+    Local xEncoded := Nil as Variant
+    Local cResult  := cInput as Character
+
+    If !Empty(cInput)
+        xEncoded := EncodeUTF8(cInput)
+        If ValType(xEncoded) == "C" .And. !Empty(xEncoded)
+            cResult := xEncoded
+        EndIf
+    EndIf
+Return cResult

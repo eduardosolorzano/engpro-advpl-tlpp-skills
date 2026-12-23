@@ -1,0 +1,418 @@
+#include "tlpp-core.th"
+#include "totvs.ch"
+
+/*/{Protheus.doc} RestOPLP
+Executa integração REST (POST) com o operador logístico (OPL) da AFIP.
+@type user function
+@author Wagner Gomes (Modernizado para TL++)
+@since 16/04/2024
+@version 12.1.2410
+@param cResource, character, Caminho do recurso REST a ser concatenado à URL base (ex.: "/pedido")
+@param cPostParms, character, Corpo JSON da requisição HTTP POST
+@return array, Array com 3 posições: {lRetorno (logical), cResult (character), aResult (array)}
+@example
+    Local aRet := U_RestOPLP("/pedido", '{"codigo":"001"}') as Array
+@obs
+    Parâmetros SX6 utilizados:
+    - ES_OPLURL  : URL base da API do operador logístico (pode conter path base)
+    - ES_OPLUSR  : Usuário para autenticação HTTP Basic
+    - ES_OPLPSW  : Senha para autenticação HTTP Basic
+    - ES_OPLTID  : TenantId no formato "empresa,filial"
+    - ES_OPLTOUT : Timeout da requisição em segundos (padrão: 180)
+@history 10/12/2026, Especialista AdvPL/TLPP, Modernização de AdvPL (.prw) para TL++ (.tlpp) com FWRest, JsonObject, tipagem estática, Try-Catch e FWLogMsg.
+/*/
+User Function RestOPLP(cResource as Character, cPostParms as Character) as Array
+    Local cBaseUri      := AllTrim(SuperGetMV("ES_OPLURL", .F., "")) as Character
+    Local cUserId       := AllTrim(SuperGetMV("ES_OPLUSR", .F., "")) as Character
+    Local cPassword     := AllTrim(SuperGetMV("ES_OPLPSW", .F., "")) as Character
+    Local cTenantId     := AllTrim(SuperGetMV("ES_OPLTID", .F., "")) as Character
+    Local xTimeOut      := SuperGetMV("ES_OPLTOUT", .F., 180) as Variant
+    Local nTimeOut      := 180 as Numeric
+    Local aUrlParts     := {} as Array
+    Local cHost         := "" as Character
+    Local cPath         := "" as Character
+    Local cFullUrl      := "" as Character
+    Local aHeader       := {} as Array
+    Local oRestClient   := Nil as Object
+    Local lConnected    := .F. as Logical
+    Local cHttpCode     := "" as Character
+    Local xResponse     := Nil as Variant
+    Local cResponse     := "" as Character
+    Local cLastError    := "" as Character
+    Local aOutput       := {} as Array
+    Local oError        := Nil as Object
+
+    If Empty(cBaseUri)
+        LogRestEvent("ERROR", "RestOPLP.config", "", "", "Parametro ES_OPLURL nao configurado ou vazio.", "")
+        Return BuildUndefinedResult()
+    EndIf
+
+    If ValType(xTimeOut) == "N"
+        nTimeOut := xTimeOut
+    ElseIf ValType(xTimeOut) == "C"
+        nTimeOut := Val(AllTrim(xTimeOut))
+    EndIf
+
+    If nTimeOut <= 0
+        nTimeOut := 180
+    EndIf
+
+    aUrlParts := SplitUrlHostAndPath(cBaseUri, cResource)
+    cHost     := aUrlParts[1]
+    cPath     := aUrlParts[2]
+    cFullUrl  := cHost + cPath
+    aHeader   := BuildRequestHeaders(cTenantId, cUserId, cPassword)
+
+    Try
+        oRestClient := FWRest():New(cHost)
+        oRestClient:SetPath(cPath)
+        oRestClient:SetTimeOut(nTimeOut)
+        // Desabilita validação interna de status HTTP para permitir leitura do JSON de erro (4xx/5xx)
+        oRestClient:SetChkStatus(.F.)
+        oRestClient:SetPostParams(cPostParms)
+
+        lConnected := oRestClient:Post(aHeader)
+        cHttpCode  := AllTrim(cValToChar(oRestClient:GetHTTPCode()))
+        xResponse  := oRestClient:GetResult()
+        If ValType(xResponse) == "C"
+            cResponse := xResponse
+        EndIf
+        cLastError := AllTrim(cValToChar(oRestClient:GetLastError()))
+
+        If !lConnected .Or. Empty(cResponse)
+            LogRestEvent("ERROR", "RestOPLP.transport", cFullUrl, cHttpCode, cLastError, cResponse)
+            aOutput := BuildUndefinedResult()
+        Else
+            If Val(cHttpCode) >= 200 .And. Val(cHttpCode) < 300
+                LogRestEvent("INFO", "RestOPLP.success", cFullUrl, cHttpCode, "Requisicao concluida", "")
+            Else
+                LogRestEvent("ERROR", "RestOPLP.http", cFullUrl, cHttpCode, cLastError, cResponse)
+            EndIf
+
+            aOutput := ParseOplResponse(cResponse, cHttpCode, cFullUrl)
+        EndIf
+    Catch oError
+        LogRestEvent("ERROR", "RestOPLP.exception", cFullUrl, cHttpCode, AllTrim(cValToChar(oError:Description)), "")
+        aOutput := BuildUndefinedResult()
+    EndTry
+
+    If ValType(oRestClient) == "O"
+        FreeObj(oRestClient)
+    EndIf
+Return aOutput
+
+/*/{Protheus.doc} SplitUrlHostAndPath
+Separa a URL base (esquema + host + porta) do caminho completo do recurso para uso seguro no FWRest.
+@type function
+@author Especialista AdvPL/TLPP
+@since 10/12/2026
+@param cBaseUri, character, URL base obtida do parâmetro ES_OPLURL (com ou sem path base)
+@param cResource, character, Recurso adicional a ser anexado ao path base
+@return array, Array no formato {cHost, cFullPath}
+/*/
+Static Function SplitUrlHostAndPath(cBaseUri as Character, cResource as Character) as Array
+    Local cTrimUri      := AllTrim(cBaseUri) as Character
+    Local cTrimResource := AllTrim(cResource) as Character
+    Local nSchemePos    := 0 as Numeric
+    Local nSearchStart  := 1 as Numeric
+    Local nSlashPos     := 0 as Numeric
+    Local cHost         := "" as Character
+    Local cBasePath     := "" as Character
+    Local cFullPath     := "" as Character
+
+    nSchemePos := At("://", cTrimUri)
+    If nSchemePos > 0
+        nSearchStart := nSchemePos + 3
+    EndIf
+
+    nSlashPos := At("/", SubStr(cTrimUri, nSearchStart))
+    If nSlashPos > 0
+        nSlashPos := nSlashPos + nSearchStart - 1
+        cHost     := SubStr(cTrimUri, 1, nSlashPos - 1)
+        cBasePath := SubStr(cTrimUri, nSlashPos)
+    Else
+        cHost     := cTrimUri
+        cBasePath := ""
+    EndIf
+
+    // Remove barra final do path base para evitar duplicação ("//") ao concatenar o recurso
+    If Len(cBasePath) > 1 .And. Right(cBasePath, 1) == "/"
+        cBasePath := SubStr(cBasePath, 1, Len(cBasePath) - 1)
+    EndIf
+
+    If Empty(cTrimResource)
+        cFullPath := cBasePath
+    ElseIf Left(cTrimResource, 1) == "?"
+        cFullPath := cBasePath + cTrimResource
+    ElseIf Left(cTrimResource, 1) == "/"
+        cFullPath := cBasePath + cTrimResource
+    Else
+        cFullPath := cBasePath + "/" + cTrimResource
+    EndIf
+
+    If Empty(cFullPath)
+        cFullPath := "/"
+    ElseIf Left(cFullPath, 1) <> "/"
+        cFullPath := "/" + cFullPath
+    EndIf
+Return {cHost, cFullPath}
+
+/*/{Protheus.doc} BuildRequestHeaders
+Monta o array de cabeçalhos HTTP para autenticação Basic e identificação de tenant.
+@type function
+@author Especialista AdvPL/TLPP
+@since 10/12/2026
+@param cTenantId, character, Identificador de empresa/filial do tenant (ex.: "01,010201")
+@param cUserId, character, Usuário de autenticação HTTP Basic
+@param cPassword, character, Senha de autenticação HTTP Basic
+@return array, Lista de cabeçalhos HTTP no formato "Chave: Valor"
+/*/
+Static Function BuildRequestHeaders(cTenantId as Character, cUserId as Character, cPassword as Character) as Array
+    Local aHeader := {} as Array
+
+    If !Empty(cTenantId)
+        aAdd(aHeader, "tenantid: " + cTenantId)
+    EndIf
+
+    aAdd(aHeader, "Accept-Charset: utf-8")
+    aAdd(aHeader, "Content-Type: application/json")
+    aAdd(aHeader, "Accept: application/json")
+
+    If !Empty(cUserId) .Or. !Empty(cPassword)
+        aAdd(aHeader, "Authorization: Basic " + Encode64(cUserId + ":" + cPassword))
+    EndIf
+Return aHeader
+
+/*/{Protheus.doc} ParseOplResponse
+Interpreta o payload JSON retornado pela API OPL e monta a estrutura de retorno padronizada.
+@type function
+@author Especialista AdvPL/TLPP
+@since 10/12/2026
+@param cResponse, character, Corpo bruto da resposta HTTP
+@param cHttpCode, character, Código HTTP retornado pelo servidor
+@param cFullUrl, character, URL completa chamada (usada apenas para log)
+@return array, Array com 3 posições: {lRetorno, cResult, aResult}
+/*/
+Static Function ParseOplResponse(cResponse as Character, cHttpCode as Character, cFullUrl as Character) as Array
+    Local jResponse     := JsonObject():New() as Json
+    Local xParseErr     := Nil as Variant
+    Local lParsed       := .F. as Logical
+    Local lHasCode      := .F. as Logical
+    Local lHasMessage   := .F. as Logical
+    Local lHasStatus    := .F. as Logical
+    Local lDummyFound   := .F. as Logical
+    Local xCode         := Nil as Variant
+    Local xMessage      := Nil as Variant
+    Local xStatus       := Nil as Variant
+    Local xMsgCode      := Nil as Variant
+    Local xMsgDesc      := Nil as Variant
+    Local xLog          := Nil as Variant
+    Local cStatus       := "" as Character
+    Local cMsgCode      := "" as Character
+    Local cMsgDesc      := "" as Character
+    Local cLogText      := "" as Character
+    Local lSuccess      := .F. as Logical
+    Local cLineBreak    := Chr(13) + Chr(10) as Character
+    Local cResultText   := "" as Character
+    Local aResultDetail := {} as Array
+
+    xParseErr := jResponse:FromJson(cResponse)
+    lParsed   := (ValType(xParseErr) == "U") .Or. (ValType(xParseErr) == "C" .And. Empty(xParseErr))
+
+    If !lParsed
+        LogRestEvent("ERROR", "RestOPLP.parse", cFullUrl, cHttpCode, "Falha ao desserializar JSON: " + cValToChar(xParseErr), cResponse)
+        FreeObj(jResponse)
+        Return BuildFailureResult(cResponse)
+    EndIf
+
+    xCode    := GetJsonValueCI(jResponse, "CODE", @lHasCode)
+    xMessage := GetJsonValueCI(jResponse, "MESSAGE", @lHasMessage)
+    xStatus  := GetJsonValueCI(jResponse, "STATUSINTEGRACAO", @lHasStatus)
+
+    If lHasCode
+        cStatus  := "ERRO"
+        cMsgCode := AllTrim(cValToChar(xCode))
+        cMsgDesc := NormalizeResponseText(xMessage)
+
+        cResultText := "Status: " + cStatus + cLineBreak
+        cResultText += "CdMensagem: " + cMsgCode + "-" + cMsgDesc + cLineBreak
+        cResultText += "Obs.: "
+
+        aAdd(aResultDetail, {"Status da Integracao:", cStatus})
+        aAdd(aResultDetail, {"Mensagem:", cMsgCode + "-" + cMsgDesc})
+        aAdd(aResultDetail, {"Obs.: ", " "})
+
+    ElseIf lHasMessage
+        cStatus  := "ERRO"
+        cMsgCode := "FALHA"
+        cMsgDesc := NormalizeResponseText(xMessage)
+
+        cResultText := "Status: " + cStatus + cLineBreak
+        cResultText += "CdMensagem: " + cMsgCode + "-" + cMsgDesc + cLineBreak
+
+        aAdd(aResultDetail, {"Status da Integracao:", cStatus})
+        aAdd(aResultDetail, {"Mensagem:", cMsgCode + "-" + cMsgDesc})
+        aAdd(aResultDetail, {"Obs.: ", " "})
+
+    ElseIf lHasStatus
+        xMsgCode := GetJsonValueCI(jResponse, "CODIGOMENSAGEM", @lDummyFound)
+        xMsgDesc := GetJsonValueCI(jResponse, "DESCRICAOMENSAGEM", @lDummyFound)
+        xLog     := GetJsonValueCI(jResponse, "LOG", @lDummyFound)
+
+        cStatus  := AllTrim(cValToChar(xStatus))
+        cMsgCode := AllTrim(cValToChar(xMsgCode))
+        cMsgDesc := NormalizeResponseText(xMsgDesc)
+        cLogText := NormalizeResponseText(xLog)
+
+        cResultText := "Status: " + cStatus + cLineBreak
+        cResultText += "CdMensagem: " + cMsgCode + "-" + cMsgDesc + cLineBreak
+        cResultText += "Obs.: " + cLogText
+
+        aAdd(aResultDetail, {"Status da Integracao: ", cStatus})
+        aAdd(aResultDetail, {"Mensagem: ", cMsgCode + "-" + cMsgDesc})
+        aAdd(aResultDetail, {"Obs.: ", cLogText})
+
+        If Upper(cStatus) <> "ERRO"
+            lSuccess := .T.
+        EndIf
+
+    Else
+        FreeObj(jResponse)
+        Return BuildFailureResult(cResponse)
+    EndIf
+
+    FreeObj(jResponse)
+Return {lSuccess, cResultText, aResultDetail}
+
+/*/{Protheus.doc} GetJsonValueCI
+Obtém o valor de uma propriedade de um JsonObject realizando busca insensível a maiúsculas/minúsculas.
+@type function
+@author Especialista AdvPL/TLPP
+@since 10/12/2026
+@param jSource, json, Instância de JsonObject já carregada via FromJson
+@param cTargetKey, character, Nome da chave a localizar (case-insensitive)
+@param lFound, logical, Parâmetro passado por referência indicando se a chave foi encontrada
+@return variant, Valor associado à chave localizada ou Nil caso não exista
+/*/
+Static Function GetJsonValueCI(jSource as Json, cTargetKey as Character, lFound as Logical) as Variant
+    Local aNames      := {} as Array
+    Local nIndex      := 0 as Numeric
+    Local nTotal      := 0 as Numeric
+    Local cUpperKey   := Upper(AllTrim(cTargetKey)) as Character
+    Local xValue      := Nil as Variant
+
+    lFound := .F.
+
+    If ValType(jSource) == "J"
+        aNames := jSource:GetNames()
+        If ValType(aNames) == "A"
+            nTotal := Len(aNames)
+            For nIndex := 1 To nTotal
+                If Upper(AllTrim(aNames[nIndex])) == cUpperKey
+                    lFound := .T.
+                    xValue := jSource[aNames[nIndex]]
+                    Exit
+                EndIf
+            Next nIndex
+        EndIf
+    EndIf
+Return xValue
+
+/*/{Protheus.doc} NormalizeResponseText
+Converte com segurança um valor de resposta JSON de UTF-8 para CP-1252 sem acentuação.
+@type function
+@author Especialista AdvPL/TLPP
+@since 10/12/2026
+@param xRawValue, variant, Valor bruto extraído do JSON
+@return character, Texto normalizado sem acentos (string vazia se Nil)
+/*/
+Static Function NormalizeResponseText(xRawValue as Variant) as Character
+    Local cText    := "" as Character
+    Local xDecoded := Nil as Variant
+
+    If ValType(xRawValue) == "U"
+        Return ""
+    EndIf
+
+    If ValType(xRawValue) == "C"
+        cText := xRawValue
+    Else
+        cText := cValToChar(xRawValue)
+    EndIf
+
+    If Empty(cText)
+        Return ""
+    EndIf
+
+    xDecoded := DecodeUTF8(cText)
+    If ValType(xDecoded) == "C" .And. !Empty(xDecoded)
+        cText := xDecoded
+    EndIf
+Return FwNoAccent(cText)
+
+/*/{Protheus.doc} BuildFailureResult
+Monta o array de retorno padronizado para respostas não-JSON ou estrutura JSON inesperada.
+@type function
+@author Especialista AdvPL/TLPP
+@since 10/12/2026
+@param cResponse, character, Conteúdo bruto retornado pela API
+@return array, Array com 3 posições: {.F., cResult, aResult}
+/*/
+Static Function BuildFailureResult(cResponse as Character) as Array
+    Local cLineBreak    := Chr(13) + Chr(10) as Character
+    Local cResultText   := "" as Character
+    Local aResultDetail := {} as Array
+
+    cResultText := "Status: FALHA" + cLineBreak
+    cResultText += "CdMensagem: FALHA-" + cResponse + cLineBreak
+    cResultText += "Obs.: "
+
+    aAdd(aResultDetail, {"Status da Integracao:", "FALHA"})
+    aAdd(aResultDetail, {"Mensagem: FALHA-", cResponse})
+    aAdd(aResultDetail, {"Obs.: ", " "})
+Return {.F., cResultText, aResultDetail}
+
+/*/{Protheus.doc} BuildUndefinedResult
+Monta o array de retorno padronizado quando não há resposta da API ou ocorre falha de transporte.
+@type function
+@author Especialista AdvPL/TLPP
+@since 10/12/2026
+@return array, Array com 3 posições: {.F., cResult, aResult}
+/*/
+Static Function BuildUndefinedResult() as Array
+    Local cLineBreak    := Chr(13) + Chr(10) as Character
+    Local cResultText   := "" as Character
+    Local aResultDetail := {} as Array
+
+    cResultText := "Status: INDEFINIDO" + cLineBreak
+    cResultText += "CdMensagem: 0-Indefinido" + cLineBreak
+    cResultText += "Obs.: Nao houve Retorno da API"
+
+    aAdd(aResultDetail, {"Status da Integracao:", "INDEFINIDO"})
+    aAdd(aResultDetail, {"Mensagem:", "0-Indefinido"})
+    aAdd(aResultDetail, {"Obs.: ", "Nao houve Retorno da API"})
+Return {.F., cResultText, aResultDetail}
+
+/*/{Protheus.doc} LogRestEvent
+Registra eventos e falhas da integração REST via FWLogMsg sem expor credenciais.
+@type function
+@author Especialista AdvPL/TLPP
+@since 10/12/2026
+@param cSeverity, character, Severidade do log ("INFO", "WARN", "ERROR")
+@param cStage, character, Identificador da etapa onde ocorreu o evento
+@param cUrl, character, URL chamada na requisição
+@param cHttpCode, character, Código de status HTTP retornado
+@param cDetail, character, Mensagem descritiva do evento ou erro
+@param cBody, character, Corpo da resposta (truncado em 500 caracteres no log)
+@return nil, Sem retorno
+/*/
+Static Function LogRestEvent(cSeverity as Character, cStage as Character, cUrl as Character, cHttpCode as Character, cDetail as Character, cBody as Character)
+    Local cLogMessage := "" as Character
+
+    cLogMessage := cStage + " | URL=" + cUrl + " | HTTP=" + cHttpCode + " | MSG=" + cDetail
+    If !Empty(cBody)
+        cLogMessage += " | BODY=" + SubStr(cBody, 1, 500)
+    EndIf
+
+    FWLogMsg(cSeverity, , "RESTOPLP", FunName(), , "01", cLogMessage, 0, 0, {})
+Return Nil

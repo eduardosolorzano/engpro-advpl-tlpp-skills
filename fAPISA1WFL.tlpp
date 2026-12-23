@@ -1,0 +1,477 @@
+#include "tlpp-core.th"
+#include "totvs.ch"
+
+Namespace custom.api.clientes
+
+/*/{Protheus.doc} CustomerWorkflow
+Classe responsável por montar o corpo HTML5/CSS responsivo e enviar notificações de workflow por e-mail sobre operações CRUD na tabela SA1.
+@type class
+@author Especialista AdvPL/TLPP
+@since 10/12/2026
+@version 12.1.2410
+@obs
+    Parâmetros SX6 utilizados:
+    - MV_X_MAILWF : E-mail remetente das notificações de workflow
+    - MV_RELSERV  : Servidor SMTP (ex.: "smtp.empresa.com.br:587")
+    - MV_RELACNT  : Conta de e-mail padrão do Protheus (fallback de autenticação)
+    - MV_RELAUSR  : Usuário específico para autenticação SMTP (opcional)
+    - MV_RELPSW   : Senha da conta SMTP
+    - MV_RELAPSW  : Senha específica para autenticação SMTP (opcional)
+    - MV_RELAUTH  : Indica se exige autenticação SMTP (.T./.F.)
+    - MV_RELSSL   : Indica uso de SSL (.T./.F.)
+    - MV_RELTLS   : Indica uso de TLS (.T./.F.)
+    - MV_RELTIME  : Timeout de conexão SMTP em segundos (padrão: 60)
+/*/
+Class CustomerWorkflow
+    Private Data cFromEmail as Character
+    Private Data cSmtpRaw   as Character
+    Private Data cSmtpUser  as Character
+    Private Data cSmtpPass  as Character
+    Private Data lUseAuth   as Logical
+    Private Data lUseSSL    as Logical
+    Private Data lUseTLS    as Logical
+    Private Data nTimeOut   as Numeric
+
+    Public Method New() as Object
+    Public Method SendNotification(cOperation as Character, jCustomer as Json) as Json
+    Public Method Destroy()
+
+    Private Method BuildSubject(cOperation as Character, jCustomer as Json) as Character
+    Private Method BuildHtmlBody(cOperation as Character, jCustomer as Json) as Character
+    Private Method ParseSmtpHostAndPort(cServerRaw as Character) as Array
+    Private Method GetOperationMeta(cOperation as Character) as Array
+    Private Method GetJsonTextSafe(jSource as Json, cKey as Character) as Character
+    Private Method EscapeHtml(cInput as Character) as Character
+    Private Method ToUtf8Safe(cInput as Character) as Character
+EndClass
+
+/*/{Protheus.doc} CustomerWorkflow::New
+Construtor da classe CustomerWorkflow. Carrega os parâmetros SMTP e o remetente MV_X_MAILWF.
+@type method
+@author Especialista AdvPL/TLPP
+@since 10/12/2026
+@return object, Instância de CustomerWorkflow
+/*/
+Method New() as Object Class CustomerWorkflow
+    Local cRelAcnt := AllTrim(SuperGetMV("MV_RELACNT", .F., "")) as Character
+    Local cRelAUsr := AllTrim(SuperGetMV("MV_RELAUSR", .F., "")) as Character
+    Local cRelPsw  := AllTrim(SuperGetMV("MV_RELPSW",  .F., "")) as Character
+    Local cRelAPsw := AllTrim(SuperGetMV("MV_RELAPSW", .F., "")) as Character
+    Local xTimeOut := SuperGetMV("MV_RELTIME", .F., 60) as Variant
+
+    ::cFromEmail := AllTrim(SuperGetMV("MV_X_MAILWF", .F., ""))
+    ::cSmtpRaw   := AllTrim(SuperGetMV("MV_RELSERV",  .F., ""))
+    ::lUseAuth   := SuperGetMV("MV_RELAUTH", .F., .T.)
+    ::lUseSSL    := SuperGetMV("MV_RELSSL",  .F., .F.)
+    ::lUseTLS    := SuperGetMV("MV_RELTLS",  .F., .T.)
+    ::nTimeOut   := 60
+
+    If !Empty(cRelAUsr)
+        ::cSmtpUser := cRelAUsr
+    ElseIf !Empty(cRelAcnt)
+        ::cSmtpUser := cRelAcnt
+    Else
+        ::cSmtpUser := ::cFromEmail
+    EndIf
+
+    If !Empty(cRelAPsw)
+        ::cSmtpPass := cRelAPsw
+    Else
+        ::cSmtpPass := cRelPsw
+    EndIf
+
+    If ValType(xTimeOut) == "N" .And. xTimeOut > 0
+        ::nTimeOut := xTimeOut
+    ElseIf ValType(xTimeOut) == "C" .And. Val(AllTrim(xTimeOut)) > 0
+        ::nTimeOut := Val(AllTrim(xTimeOut))
+    EndIf
+Return Self
+
+/*/{Protheus.doc} CustomerWorkflow::SendNotification
+Envia o e-mail de workflow HTML5/CSS para o destinatário informado no campo A1_MAIL do cliente.
+@type method
+@author Especialista AdvPL/TLPP
+@since 10/12/2026
+@param cOperation, character, Tipo de operação executada ("INCLUSAO", "ALTERACAO" ou "EXCLUSAO")
+@param jCustomer, json, Objeto JSON contendo os dados do cliente (incluindo o campo email/A1_MAIL)
+@return json, Objeto JSON com status do disparo {"sent": logical, "from": character, "to": character, "message": character}
+/*/
+Method SendNotification(cOperation as Character, jCustomer as Json) as Json
+    Local jResult    := JsonObject():New() as Json
+    Local cToEmail   := "" as Character
+    Local cSubject   := "" as Character
+    Local cHtmlBody  := "" as Character
+    Local aSmtpInfo  := {} as Array
+    Local cSmtpHost  := "" as Character
+    Local nSmtpPort  := 587 as Numeric
+    Local oServer    := Nil as Object
+    Local oMessage   := Nil as Object
+    Local nRetCode   := 0 as Numeric
+    Local cErrorText := "" as Character
+    Local lConnected := .F. as Logical
+    Local oError     := Nil as Object
+
+    cToEmail := ::GetJsonTextSafe(jCustomer, "email")
+    If Empty(cToEmail)
+        cToEmail := ::GetJsonTextSafe(jCustomer, "A1_MAIL")
+    EndIf
+
+    jResult["sent"]    := .F.
+    jResult["from"]    := ::cFromEmail
+    jResult["to"]      := cToEmail
+    jResult["message"] := ""
+
+    If Empty(::cFromEmail)
+        jResult["message"] := "Parametro MV_X_MAILWF nao configurado."
+        FWLogMsg("WARN", , "FAPISA1WFL", FunName(), , "01", jResult["message"], 0, 0, {})
+        Return jResult
+    EndIf
+
+    If Empty(cToEmail)
+        jResult["message"] := "Cliente sem e-mail informado no campo A1_MAIL."
+        FWLogMsg("WARN", , "FAPISA1WFL", FunName(), , "01", jResult["message"], 0, 0, {})
+        Return jResult
+    EndIf
+
+    If Empty(::cSmtpRaw)
+        jResult["message"] := "Parametro MV_RELSERV nao configurado para envio SMTP."
+        FWLogMsg("WARN", , "FAPISA1WFL", FunName(), , "01", jResult["message"], 0, 0, {})
+        Return jResult
+    EndIf
+
+    aSmtpInfo := ::ParseSmtpHostAndPort(::cSmtpRaw)
+    cSmtpHost := aSmtpInfo[1]
+    nSmtpPort := aSmtpInfo[2]
+    cSubject  := ::ToUtf8Safe(::BuildSubject(cOperation, jCustomer))
+    cHtmlBody := ::ToUtf8Safe(::BuildHtmlBody(cOperation, jCustomer))
+
+    Try
+        oServer := TMailManager():New()
+        oServer:SetUseSSL(::lUseSSL)
+        oServer:SetUseTLS(::lUseTLS)
+
+        nRetCode := oServer:Init("", cSmtpHost, ::cSmtpUser, ::cSmtpPass, 0, nSmtpPort)
+        If nRetCode <> 0
+            cErrorText := "Falha ao inicializar SMTP: " + AllTrim(cValToChar(oServer:GetErrorString(nRetCode)))
+            jResult["message"] := cErrorText
+            FWLogMsg("ERROR", , "FAPISA1WFL", FunName(), , "01", cErrorText, 0, 0, {})
+        Else
+            oServer:SetSmtpTimeOut(::nTimeOut)
+
+            nRetCode := oServer:SmtpConnect()
+            If nRetCode <> 0
+                cErrorText := "Falha ao conectar ao servidor SMTP: " + AllTrim(cValToChar(oServer:GetErrorString(nRetCode)))
+                jResult["message"] := cErrorText
+                FWLogMsg("ERROR", , "FAPISA1WFL", FunName(), , "01", cErrorText, 0, 0, {})
+            Else
+                lConnected := .T.
+
+                If ::lUseAuth
+                    nRetCode := oServer:SMTPAuth(::cSmtpUser, ::cSmtpPass)
+                EndIf
+
+                If nRetCode <> 0
+                    cErrorText := "Falha na autenticacao SMTP: " + AllTrim(cValToChar(oServer:GetErrorString(nRetCode)))
+                    jResult["message"] := cErrorText
+                    FWLogMsg("ERROR", , "FAPISA1WFL", FunName(), , "01", cErrorText, 0, 0, {})
+                Else
+                    oMessage := TMailMessage():New()
+                    oMessage:Clear()
+                    oMessage:cFrom    := ::cFromEmail
+                    oMessage:cTo      := cToEmail
+                    oMessage:cSubject := cSubject
+                    oMessage:cBody    := cHtmlBody
+
+                    nRetCode := oMessage:Send(oServer)
+                    If nRetCode <> 0
+                        cErrorText := "Falha ao enviar e-mail de workflow: " + AllTrim(cValToChar(oServer:GetErrorString(nRetCode)))
+                        jResult["message"] := cErrorText
+                        FWLogMsg("ERROR", , "FAPISA1WFL", FunName(), , "01", cErrorText, 0, 0, {})
+                    Else
+                        jResult["sent"]    := .T.
+                        jResult["message"] := "Workflow enviado com sucesso."
+                        FWLogMsg("INFO", , "FAPISA1WFL", FunName(), , "01", "Workflow (" + Upper(cOperation) + ") enviado para " + cToEmail, 0, 0, {})
+                    EndIf
+                EndIf
+            EndIf
+        EndIf
+    Catch oError
+        cErrorText := "Excecao ao enviar workflow: " + AllTrim(cValToChar(oError:Description))
+        jResult["message"] := cErrorText
+        FWLogMsg("ERROR", , "FAPISA1WFL", FunName(), , "01", cErrorText, 0, 0, {})
+    EndTry
+
+    If ValType(oMessage) == "O"
+        FreeObj(oMessage)
+    EndIf
+
+    If ValType(oServer) == "O"
+        If lConnected
+            oServer:SmtpDisconnect()
+        EndIf
+        FreeObj(oServer)
+    EndIf
+Return jResult
+
+/*/{Protheus.doc} CustomerWorkflow::BuildSubject
+Monta o assunto padronizado do e-mail conforme a operação executada.
+@type method
+@author Especialista AdvPL/TLPP
+@since 10/12/2026
+@param cOperation, character, Tipo de operação ("INCLUSAO", "ALTERACAO", "EXCLUSAO")
+@param jCustomer, json, Dados do cliente
+@return character, Assunto do e-mail
+/*/
+Method BuildSubject(cOperation as Character, jCustomer as Json) as Character Class CustomerWorkflow
+    Local aMeta   := ::GetOperationMeta(cOperation) as Array
+    Local cCode   := ::GetJsonTextSafe(jCustomer, "code") as Character
+    Local cStore  := ::GetJsonTextSafe(jCustomer, "store") as Character
+    Local cName   := ::GetJsonTextSafe(jCustomer, "name") as Character
+    Local cResult := "" as Character
+
+    cResult := "[TOTVS Protheus] Cadastro de Cliente " + aMeta[1] + " - " + cCode + "/" + cStore
+    If !Empty(cName)
+        cResult += " - " + cName
+    EndIf
+Return cResult
+
+/*/{Protheus.doc} CustomerWorkflow::BuildHtmlBody
+Constrói o corpo do e-mail em HTML5 e CSS moderno, responsivo e compatível com clientes de e-mail corporativos.
+@type method
+@author Especialista AdvPL/TLPP
+@since 10/12/2026
+@param cOperation, character, Tipo de operação ("INCLUSAO", "ALTERACAO", "EXCLUSAO")
+@param jCustomer, json, Dados do cliente
+@return character, Documento HTML5 completo
+/*/
+Method BuildHtmlBody(cOperation as Character, jCustomer as Json) as Character Class CustomerWorkflow
+    Local cEOL         := Chr(13) + Chr(10) as Character
+    Local aMeta        := ::GetOperationMeta(cOperation) as Array
+    Local cActionLabel := aMeta[1] as Character
+    Local cHeaderColor := aMeta[2] as Character
+    Local cBadgeBg     := aMeta[3] as Character
+    Local cBadgeText   := aMeta[4] as Character
+    Local cIntroText   := aMeta[5] as Character
+    Local cCode        := ::EscapeHtml(::GetJsonTextSafe(jCustomer, "code")) as Character
+    Local cStore       := ::EscapeHtml(::GetJsonTextSafe(jCustomer, "store")) as Character
+    Local cName        := ::EscapeHtml(::GetJsonTextSafe(jCustomer, "name")) as Character
+    Local cShortName   := ::EscapeHtml(::GetJsonTextSafe(jCustomer, "shortName")) as Character
+    Local cTaxId       := ::EscapeHtml(::GetJsonTextSafe(jCustomer, "taxId")) as Character
+    Local cType        := ::EscapeHtml(::GetJsonTextSafe(jCustomer, "type")) as Character
+    Local cEmail       := ::EscapeHtml(::GetJsonTextSafe(jCustomer, "email")) as Character
+    Local cPhone       := ::EscapeHtml(::GetJsonTextSafe(jCustomer, "phone")) as Character
+    Local cAddress     := ::EscapeHtml(::GetJsonTextSafe(jCustomer, "address")) as Character
+    Local cDistrict    := ::EscapeHtml(::GetJsonTextSafe(jCustomer, "neighborhood")) as Character
+    Local cCity        := ::EscapeHtml(::GetJsonTextSafe(jCustomer, "city")) as Character
+    Local cState       := ::EscapeHtml(::GetJsonTextSafe(jCustomer, "state")) as Character
+    Local cZipCode     := ::EscapeHtml(::GetJsonTextSafe(jCustomer, "zipCode")) as Character
+    Local cDateTime    := DToC(Date()) + " às " + Time() as Character
+    Local cBranchInfo  := AllTrim(cValToChar(cEmpAnt)) + " / " + AllTrim(cValToChar(cFilAnt)) as Character
+    Local cHtml        := "" as Character
+
+    cHtml += '<!DOCTYPE html>' + cEOL
+    cHtml += '<html lang="pt-BR">' + cEOL
+    cHtml += '<head>' + cEOL
+    cHtml += '<meta charset="UTF-8">' + cEOL
+    cHtml += '<meta name="viewport" content="width=device-width, initial-scale=1.0">' + cEOL
+    cHtml += '<title>Notificação de Cadastro de Cliente</title>' + cEOL
+    cHtml += '<style>' + cEOL
+    cHtml += '  body { margin: 0; padding: 0; background-color: #F1F5F9; font-family: "Segoe UI", Roboto, Helvetica, Arial, sans-serif; color: #1E293B; }' + cEOL
+    cHtml += '  .wrapper { width: 100%; background-color: #F1F5F9; padding: 28px 12px; }' + cEOL
+    cHtml += '  .card { max-width: 640px; margin: 0 auto; background-color: #FFFFFF; border-radius: 12px; overflow: hidden; box-shadow: 0 8px 24px rgba(15, 23, 42, 0.08); border: 1px solid #E2E8F0; }' + cEOL
+    cHtml += '  .header { padding: 28px 32px; color: #FFFFFF; }' + cEOL
+    cHtml += '  .header h1 { margin: 8px 0 4px 0; font-size: 22px; font-weight: 600; letter-spacing: -0.2px; }' + cEOL
+    cHtml += '  .header p { margin: 0; font-size: 13px; opacity: 0.92; }' + cEOL
+    cHtml += '  .badge { display: inline-block; padding: 4px 12px; border-radius: 999px; font-size: 11px; font-weight: 700; letter-spacing: 0.6px; text-transform: uppercase; }' + cEOL
+    cHtml += '  .content { padding: 28px 32px; }' + cEOL
+    cHtml += '  .intro { margin: 0 0 20px 0; font-size: 14px; line-height: 1.6; color: #334155; }' + cEOL
+    cHtml += '  .section-title { margin: 0 0 12px 0; font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.8px; color: #64748B; }' + cEOL
+    cHtml += '  .data-table { width: 100%; border-collapse: collapse; margin-bottom: 24px; border: 1px solid #E2E8F0; border-radius: 8px; overflow: hidden; }' + cEOL
+    cHtml += '  .data-table th { width: 34%; text-align: left; padding: 11px 14px; font-size: 13px; font-weight: 600; color: #475569; background-color: #F8FAFC; border-bottom: 1px solid #E2E8F0; }' + cEOL
+    cHtml += '  .data-table td { padding: 11px 14px; font-size: 13px; color: #0F172A; background-color: #FFFFFF; border-bottom: 1px solid #E2E8F0; word-break: break-word; }' + cEOL
+    cHtml += '  .meta-box { background-color: #F8FAFC; border: 1px solid #E2E8F0; border-radius: 8px; padding: 14px 16px; font-size: 12px; color: #64748B; line-height: 1.6; }' + cEOL
+    cHtml += '  .footer { padding: 18px 32px; text-align: center; font-size: 11px; color: #94A3B8; background-color: #F8FAFC; border-top: 1px solid #E2E8F0; }' + cEOL
+    cHtml += '  @media only screen and (max-width: 600px) { .header, .content, .footer { padding: 20px !important; } }' + cEOL
+    cHtml += '</style>' + cEOL
+    cHtml += '</head>' + cEOL
+    cHtml += '<body style="margin:0;padding:0;background-color:#F1F5F9;font-family:Segoe UI,Roboto,Helvetica,Arial,sans-serif;color:#1E293B;">' + cEOL
+    cHtml += '<div class="wrapper" style="width:100%;background-color:#F1F5F9;padding:28px 12px;">' + cEOL
+    cHtml += '  <div class="card" style="max-width:640px;margin:0 auto;background-color:#FFFFFF;border-radius:12px;overflow:hidden;border:1px solid #E2E8F0;">' + cEOL
+    cHtml += '    <div class="header" style="background-color:' + cHeaderColor + ';padding:28px 32px;color:#FFFFFF;">' + cEOL
+    cHtml += '      <span class="badge" style="display:inline-block;padding:4px 12px;border-radius:999px;font-size:11px;font-weight:700;text-transform:uppercase;background-color:' + cBadgeBg + ';color:' + cBadgeText + ';">Workflow SA1 &bull; ' + cActionLabel + '</span>' + cEOL
+    cHtml += '      <h1 style="margin:10px 0 4px 0;font-size:22px;font-weight:600;color:#FFFFFF;">Cadastro de Cliente ' + cActionLabel + '</h1>' + cEOL
+    cHtml += '      <p style="margin:0;font-size:13px;color:#E2E8F0;">Notificação automática do TOTVS Protheus via API REST TL++</p>' + cEOL
+    cHtml += '    </div>' + cEOL
+    cHtml += '    <div class="content" style="padding:28px 32px;">' + cEOL
+    cHtml += '      <p class="intro" style="margin:0 0 20px 0;font-size:14px;line-height:1.6;color:#334155;">' + cIntroText + '</p>' + cEOL
+    cHtml += '      <p class="section-title" style="margin:0 0 12px 0;font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:0.8px;color:#64748B;">Dados do Cliente (SA1)</p>' + cEOL
+    cHtml += '      <table class="data-table" role="presentation" style="width:100%;border-collapse:collapse;margin-bottom:24px;border:1px solid #E2E8F0;">' + cEOL
+    cHtml += '        <tr><th style="width:34%;text-align:left;padding:11px 14px;font-size:13px;color:#475569;background-color:#F8FAFC;border-bottom:1px solid #E2E8F0;">Código / Loja</th><td style="padding:11px 14px;font-size:13px;color:#0F172A;border-bottom:1px solid #E2E8F0;"><strong>' + cCode + ' / ' + cStore + '</strong></td></tr>' + cEOL
+    cHtml += '        <tr><th style="text-align:left;padding:11px 14px;font-size:13px;color:#475569;background-color:#F8FAFC;border-bottom:1px solid #E2E8F0;">Razão Social</th><td style="padding:11px 14px;font-size:13px;color:#0F172A;border-bottom:1px solid #E2E8F0;">' + cName + '</td></tr>' + cEOL
+    cHtml += '        <tr><th style="text-align:left;padding:11px 14px;font-size:13px;color:#475569;background-color:#F8FAFC;border-bottom:1px solid #E2E8F0;">Nome Fantasia</th><td style="padding:11px 14px;font-size:13px;color:#0F172A;border-bottom:1px solid #E2E8F0;">' + cShortName + '</td></tr>' + cEOL
+    cHtml += '        <tr><th style="text-align:left;padding:11px 14px;font-size:13px;color:#475569;background-color:#F8FAFC;border-bottom:1px solid #E2E8F0;">CPF / CNPJ</th><td style="padding:11px 14px;font-size:13px;color:#0F172A;border-bottom:1px solid #E2E8F0;">' + cTaxId + '</td></tr>' + cEOL
+    cHtml += '        <tr><th style="text-align:left;padding:11px 14px;font-size:13px;color:#475569;background-color:#F8FAFC;border-bottom:1px solid #E2E8F0;">Tipo</th><td style="padding:11px 14px;font-size:13px;color:#0F172A;border-bottom:1px solid #E2E8F0;">' + cType + '</td></tr>' + cEOL
+    cHtml += '        <tr><th style="text-align:left;padding:11px 14px;font-size:13px;color:#475569;background-color:#F8FAFC;border-bottom:1px solid #E2E8F0;">E-mail (A1_MAIL)</th><td style="padding:11px 14px;font-size:13px;color:#0F172A;border-bottom:1px solid #E2E8F0;">' + cEmail + '</td></tr>' + cEOL
+    cHtml += '        <tr><th style="text-align:left;padding:11px 14px;font-size:13px;color:#475569;background-color:#F8FAFC;border-bottom:1px solid #E2E8F0;">Telefone</th><td style="padding:11px 14px;font-size:13px;color:#0F172A;border-bottom:1px solid #E2E8F0;">' + cPhone + '</td></tr>' + cEOL
+    cHtml += '        <tr><th style="text-align:left;padding:11px 14px;font-size:13px;color:#475569;background-color:#F8FAFC;border-bottom:1px solid #E2E8F0;">Endereço</th><td style="padding:11px 14px;font-size:13px;color:#0F172A;border-bottom:1px solid #E2E8F0;">' + cAddress + '</td></tr>' + cEOL
+    cHtml += '        <tr><th style="text-align:left;padding:11px 14px;font-size:13px;color:#475569;background-color:#F8FAFC;border-bottom:1px solid #E2E8F0;">Bairro / CEP</th><td style="padding:11px 14px;font-size:13px;color:#0F172A;border-bottom:1px solid #E2E8F0;">' + cDistrict + ' &bull; ' + cZipCode + '</td></tr>' + cEOL
+    cHtml += '        <tr><th style="text-align:left;padding:11px 14px;font-size:13px;color:#475569;background-color:#F8FAFC;">Cidade / UF</th><td style="padding:11px 14px;font-size:13px;color:#0F172A;">' + cCity + ' / ' + cState + '</td></tr>' + cEOL
+    cHtml += '      </table>' + cEOL
+    cHtml += '      <div class="meta-box" style="background-color:#F8FAFC;border:1px solid #E2E8F0;border-radius:8px;padding:14px 16px;font-size:12px;color:#64748B;line-height:1.6;">' + cEOL
+    cHtml += '        <strong>Empresa / Filial:</strong> ' + ::EscapeHtml(cBranchInfo) + '<br>' + cEOL
+    cHtml += '        <strong>Data / Hora:</strong> ' + ::EscapeHtml(cDateTime) + '<br>' + cEOL
+    cHtml += '        <strong>Remetente (MV_X_MAILWF):</strong> ' + ::EscapeHtml(::cFromEmail) + cEOL
+    cHtml += '      </div>' + cEOL
+    cHtml += '    </div>' + cEOL
+    cHtml += '    <div class="footer" style="padding:18px 32px;text-align:center;font-size:11px;color:#94A3B8;background-color:#F8FAFC;border-top:1px solid #E2E8F0;">' + cEOL
+    cHtml += '      Esta é uma mensagem automática enviada pelo ERP TOTVS Protheus. Por favor, não responda a este e-mail.' + cEOL
+    cHtml += '    </div>' + cEOL
+    cHtml += '  </div>' + cEOL
+    cHtml += '</div>' + cEOL
+    cHtml += '</body>' + cEOL
+    cHtml += '</html>' + cEOL
+Return cHtml
+
+/*/{Protheus.doc} CustomerWorkflow::ParseSmtpHostAndPort
+Separa host e porta do parâmetro MV_RELSERV quando informado no formato "host:porta".
+@type method
+@author Especialista AdvPL/TLPP
+@since 10/12/2026
+@param cServerRaw, character, Valor bruto do parâmetro MV_RELSERV
+@return array, Array no formato {cHost, nPort}
+/*/
+Method ParseSmtpHostAndPort(cServerRaw as Character) as Array Class CustomerWorkflow
+    Local cTrimServer := AllTrim(cServerRaw) as Character
+    Local nColonPos   := At(":", cTrimServer) as Numeric
+    Local cHost       := cTrimServer as Character
+    Local nPort       := 587 as Numeric
+
+    If ::lUseSSL
+        nPort := 465
+    EndIf
+
+    If nColonPos > 0
+        cHost := AllTrim(SubStr(cTrimServer, 1, nColonPos - 1))
+        nPort := Val(AllTrim(SubStr(cTrimServer, nColonPos + 1)))
+        If nPort <= 0
+            nPort := 587
+        EndIf
+    EndIf
+Return {cHost, nPort}
+
+/*/{Protheus.doc} CustomerWorkflow::GetOperationMeta
+Retorna rótulo, paleta de cores e texto introdutório conforme o tipo de operação CRUD.
+@type method
+@author Especialista AdvPL/TLPP
+@since 10/12/2026
+@param cOperation, character, Tipo de operação ("INCLUSAO", "ALTERACAO", "EXCLUSAO")
+@return array, {cActionLabel, cHeaderColor, cBadgeBg, cBadgeText, cIntroText}
+/*/
+Method GetOperationMeta(cOperation as Character) as Array Class CustomerWorkflow
+    Local cUpperOp := Upper(AllTrim(cOperation)) as Character
+
+    If cUpperOp == "INCLUSAO"
+        Return { ;
+            "Incluído", ;
+            "#0F766E", ;
+            "#D1FAE5", ;
+            "#065F46", ;
+            "Informamos que um novo cadastro de cliente foi incluído com sucesso no TOTVS Protheus. Confira os detalhes registrados abaixo:" ;
+        }
+    ElseIf cUpperOp == "ALTERACAO"
+        Return { ;
+            "Alterado", ;
+            "#1D4ED8", ;
+            "#DBEAFE", ;
+            "#1E40AF", ;
+            "Informamos que os dados cadastrais do cliente foram atualizados no TOTVS Protheus. Confira o resumo das informações atuais abaixo:" ;
+        }
+    ElseIf cUpperOp == "EXCLUSAO"
+        Return { ;
+            "Excluído", ;
+            "#B91C1C", ;
+            "#FEE2E2", ;
+            "#991B1B", ;
+            "Informamos que o cadastro do cliente abaixo foi excluído no TOTVS Protheus. Seguem os dados do registro removido para conferência:" ;
+        }
+    EndIf
+Return { ;
+    "Atualizado", ;
+    "#334155", ;
+    "#E2E8F0", ;
+    "#1E293B", ;
+    "Informamos que houve uma movimentação no cadastro de clientes (SA1) no TOTVS Protheus. Confira os detalhes abaixo:" ;
+}
+
+/*/{Protheus.doc} CustomerWorkflow::GetJsonTextSafe
+Extrai com segurança uma propriedade textual de um JsonObject sem risco de erro com Nil.
+@type method
+@author Especialista AdvPL/TLPP
+@since 10/12/2026
+@param jSource, json, Objeto JSON de origem
+@param cKey, character, Nome da propriedade desejada
+@return character, Conteúdo textual ou string vazia
+/*/
+Method GetJsonTextSafe(jSource as Json, cKey as Character) as Character Class CustomerWorkflow
+    Local xValue := Nil as Variant
+
+    If ValType(jSource) <> "J"
+        Return ""
+    EndIf
+
+    xValue := jSource[cKey]
+    If ValType(xValue) == "U"
+        Return ""
+    EndIf
+Return AllTrim(cValToChar(xValue))
+
+/*/{Protheus.doc} CustomerWorkflow::EscapeHtml
+Escapa caracteres reservados de HTML para evitar quebra de layout ou injeção de marcação.
+@type method
+@author Especialista AdvPL/TLPP
+@since 10/12/2026
+@param cInput, character, Texto original
+@return character, Texto seguro para HTML
+/*/
+Method EscapeHtml(cInput as Character) as Character Class CustomerWorkflow
+    Local cSafe := cInput as Character
+
+    cSafe := StrTran(cSafe, "&", "&amp;")
+    cSafe := StrTran(cSafe, "<", "&lt;")
+    cSafe := StrTran(cSafe, ">", "&gt;")
+    cSafe := StrTran(cSafe, '"', "&quot;")
+Return cSafe
+
+/*/{Protheus.doc} CustomerWorkflow::ToUtf8Safe
+Converte com segurança texto CP-1252 para UTF-8.
+@type method
+@author Especialista AdvPL/TLPP
+@since 10/12/2026
+@param cInput, character, Texto em CP-1252
+@return character, Texto codificado em UTF-8
+/*/
+Method ToUtf8Safe(cInput as Character) as Character Class CustomerWorkflow
+    Local xEncoded := Nil as Variant
+    Local cResult  := cInput as Character
+
+    If !Empty(cInput)
+        xEncoded := EncodeUTF8(cInput)
+        If ValType(xEncoded) == "C" .And. !Empty(xEncoded)
+            cResult := xEncoded
+        EndIf
+    EndIf
+Return cResult
+
+/*/{Protheus.doc} CustomerWorkflow::Destroy
+Libera referências internas da instância CustomerWorkflow.
+@type method
+@author Especialista AdvPL/TLPP
+@since 10/12/2026
+@return nil, Sem retorno
+/*/
+Method Destroy() Class CustomerWorkflow
+    ::cFromEmail := ""
+    ::cSmtpRaw   := ""
+    ::cSmtpUser  := ""
+    ::cSmtpPass  := ""
+Return Nil

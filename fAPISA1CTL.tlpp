@@ -1,0 +1,447 @@
+#include "tlpp-core.th"
+#include "totvs.ch"
+
+Namespace custom.api.clientes
+
+/*/{Protheus.doc} listCustomers
+Endpoint REST GET /api/v1/customers — Lista clientes (SA1) com paginação padrão TTALK e busca opcional.
+@type user function
+@author Especialista AdvPL/TLPP
+@since 10/12/2026
+@version 12.1.2410
+@return logical, Retorno do envio de resposta HTTP via oRest:setStatusResponse()
+@obs
+    Query Params suportados:
+    - page     : Número da página (padrão: 1)
+    - pageSize : Itens por página (padrão: 20, máximo: 100)
+    - search   : Filtro por código (A1_COD), razão social (A1_NOME) ou CPF/CNPJ (A1_CGC)
+@table SA1
+/*/
+@Get(endpoint="/api/v1/customers", description="Lista clientes cadastrados (SA1) com paginacao TTALK e filtro")
+User Function listCustomers() as Logical
+    Local jQuery    := oRest:getQueryRequest() as Json
+    Local nPage     := 1 as Numeric
+    Local nPageSize := 20 as Numeric
+    Local cSearch   := "" as Character
+    Local oService  := Nil as Object
+    Local jSvcRes   := Nil as Json
+    Local cRespBody := "" as Character
+    Local nStatus   := 200 as Numeric
+    Local oError    := Nil as Object
+
+    If ValType(jQuery) == "J"
+        If ValType(jQuery["page"]) <> "U"
+            nPage := Val(cValToChar(jQuery["page"]))
+        EndIf
+        If ValType(jQuery["pageSize"]) <> "U"
+            nPageSize := Val(cValToChar(jQuery["pageSize"]))
+        EndIf
+        If ValType(jQuery["search"]) <> "U"
+            cSearch := AllTrim(cValToChar(jQuery["search"]))
+        EndIf
+    EndIf
+
+    Try
+        oService := CustomerService():New()
+        jSvcRes  := oService:List(nPage, nPageSize, cSearch)
+
+        If jSvcRes["success"]
+            nStatus   := jSvcRes["statusCode"]
+            cRespBody := jSvcRes["data"]:toJson()
+        Else
+            nStatus   := jSvcRes["statusCode"]
+            cRespBody := BuildErrorResponse(cValToChar(nStatus), jSvcRes["message"])
+        EndIf
+    Catch oError
+        FWLogMsg("ERROR", , "FAPISA1CTL", "listCustomers", , "01", AllTrim(cValToChar(oError:Description)), 0, 0, {})
+        nStatus   := 500
+        cRespBody := BuildErrorResponse("500", "Erro interno ao listar clientes.")
+    EndTry
+
+    If ValType(oService) == "O"
+        oService:Destroy()
+    EndIf
+
+    If ValType(jSvcRes) == "J"
+        FreeObj(jSvcRes)
+    EndIf
+Return SendJsonResponse(nStatus, cRespBody)
+
+/*/{Protheus.doc} getCustomer
+Endpoint REST GET /api/v1/customers/:code/:store — Consulta um cliente específico (SA1) por código e loja.
+@type user function
+@author Especialista AdvPL/TLPP
+@since 10/12/2026
+@version 12.1.2410
+@return logical, Retorno do envio de resposta HTTP via oRest:setStatusResponse()
+@table SA1
+/*/
+@Get(endpoint="/api/v1/customers/:code/:store", description="Consulta cliente especifico (SA1) por codigo e loja")
+User Function getCustomer() as Logical
+    Local jParams   := oRest:getPathParamsRequest() as Json
+    Local cCode     := ExtractPathParam(jParams, "code") as Character
+    Local cStore    := ExtractPathParam(jParams, "store") as Character
+    Local oService  := Nil as Object
+    Local jCustomer := Nil as Json
+    Local cRespBody := "" as Character
+    Local nStatus   := 200 as Numeric
+    Local oError    := Nil as Object
+
+    If Empty(cCode) .Or. Empty(cStore)
+        Return SendJsonResponse(400, BuildErrorResponse("400", "Parametros de rota 'code' e 'store' sao obrigatorios."))
+    EndIf
+
+    Try
+        oService  := CustomerService():New()
+        jCustomer := oService:GetByKey(cCode, cStore)
+
+        If ValType(jCustomer) == "J"
+            nStatus   := 200
+            cRespBody := jCustomer:toJson()
+        Else
+            nStatus   := 404
+            cRespBody := BuildErrorResponse("404", "Cliente nao encontrado.")
+        EndIf
+    Catch oError
+        FWLogMsg("ERROR", , "FAPISA1CTL", "getCustomer", , "01", AllTrim(cValToChar(oError:Description)), 0, 0, {})
+        nStatus   := 500
+        cRespBody := BuildErrorResponse("500", "Erro interno ao consultar cliente.")
+    EndTry
+
+    If ValType(oService) == "O"
+        oService:Destroy()
+    EndIf
+
+    If ValType(jCustomer) == "J"
+        FreeObj(jCustomer)
+    EndIf
+Return SendJsonResponse(nStatus, cRespBody)
+
+/*/{Protheus.doc} createCustomer
+Endpoint REST POST /api/v1/customers — Inclui um novo cliente na SA1 e dispara workflow HTML5/CSS por e-mail.
+@type user function
+@author Especialista AdvPL/TLPP
+@since 10/12/2026
+@version 12.1.2410
+@return logical, Retorno do envio de resposta HTTP via oRest:setStatusResponse()
+@table SA1
+/*/
+@Post(endpoint="/api/v1/customers", description="Inclui novo cliente (SA1) e dispara workflow HTML5 por e-mail")
+User Function createCustomer() as Logical
+    Local xRawBody  := oRest:getBodyRequest() as Variant
+    Local cRawBody  := "" as Character
+    Local jBody     := JsonObject():New() as Json
+    Local xParseErr := Nil as Variant
+    Local lParsed   := .F. as Logical
+    Local oService  := Nil as Object
+    Local oWorkflow := Nil as Object
+    Local jSvcRes   := Nil as Json
+    Local jWfRes    := Nil as Json
+    Local jResp     := Nil as Json
+    Local cRespBody := "" as Character
+    Local nStatus   := 201 as Numeric
+    Local oError    := Nil as Object
+
+    If ValType(xRawBody) == "C"
+        cRawBody := xRawBody
+    EndIf
+
+    xParseErr := jBody:fromJson(cRawBody)
+    lParsed   := (ValType(xParseErr) == "U") .Or. (ValType(xParseErr) == "C" .And. Empty(xParseErr))
+
+    If !lParsed
+        FreeObj(jBody)
+        Return SendJsonResponse(400, BuildErrorResponse("400", "Corpo JSON invalido."))
+    EndIf
+
+    Try
+        oService := CustomerService():New()
+        jSvcRes  := oService:Create(jBody)
+        nStatus  := jSvcRes["statusCode"]
+
+        If jSvcRes["success"]
+            oWorkflow := CustomerWorkflow():New()
+            jWfRes    := oWorkflow:SendNotification("INCLUSAO", jSvcRes["data"])
+
+            jResp             := jSvcRes["data"]
+            jResp["workflow"] := jWfRes
+            cRespBody         := jResp:toJson()
+        Else
+            If ValType(jSvcRes["errors"]) == "A" .And. Len(jSvcRes["errors"]) > 0
+                cRespBody := BuildValidationErrorResponse(jSvcRes["errors"])
+            Else
+                cRespBody := BuildErrorResponse(cValToChar(nStatus), jSvcRes["message"])
+            EndIf
+        EndIf
+    Catch oError
+        FWLogMsg("ERROR", , "FAPISA1CTL", "createCustomer", , "01", AllTrim(cValToChar(oError:Description)), 0, 0, {})
+        nStatus   := 500
+        cRespBody := BuildErrorResponse("500", "Erro interno ao incluir cliente.")
+    EndTry
+
+    If ValType(oWorkflow) == "O"
+        oWorkflow:Destroy()
+    EndIf
+
+    If ValType(oService) == "O"
+        oService:Destroy()
+    EndIf
+
+    If ValType(jWfRes) == "J"
+        FreeObj(jWfRes)
+    EndIf
+
+    If ValType(jSvcRes) == "J"
+        FreeObj(jSvcRes)
+    EndIf
+
+    FreeObj(jBody)
+Return SendJsonResponse(nStatus, cRespBody)
+
+/*/{Protheus.doc} updateCustomer
+Endpoint REST PUT /api/v1/customers/:code/:store — Atualiza cliente na SA1 e dispara workflow HTML5/CSS por e-mail.
+@type user function
+@author Especialista AdvPL/TLPP
+@since 10/12/2026
+@version 12.1.2410
+@return logical, Retorno do envio de resposta HTTP via oRest:setStatusResponse()
+@table SA1
+/*/
+@Put(endpoint="/api/v1/customers/:code/:store", description="Atualiza cadastro de cliente (SA1) e dispara workflow HTML5 por e-mail")
+User Function updateCustomer() as Logical
+    Local jParams   := oRest:getPathParamsRequest() as Json
+    Local cCode     := ExtractPathParam(jParams, "code") as Character
+    Local cStore    := ExtractPathParam(jParams, "store") as Character
+    Local xRawBody  := oRest:getBodyRequest() as Variant
+    Local cRawBody  := "" as Character
+    Local jBody     := JsonObject():New() as Json
+    Local xParseErr := Nil as Variant
+    Local lParsed   := .F. as Logical
+    Local oService  := Nil as Object
+    Local oWorkflow := Nil as Object
+    Local jSvcRes   := Nil as Json
+    Local jWfRes    := Nil as Json
+    Local jResp     := Nil as Json
+    Local cRespBody := "" as Character
+    Local nStatus   := 200 as Numeric
+    Local oError    := Nil as Object
+
+    If Empty(cCode) .Or. Empty(cStore)
+        FreeObj(jBody)
+        Return SendJsonResponse(400, BuildErrorResponse("400", "Parametros de rota 'code' e 'store' sao obrigatorios."))
+    EndIf
+
+    If ValType(xRawBody) == "C"
+        cRawBody := xRawBody
+    EndIf
+
+    xParseErr := jBody:fromJson(cRawBody)
+    lParsed   := (ValType(xParseErr) == "U") .Or. (ValType(xParseErr) == "C" .And. Empty(xParseErr))
+
+    If !lParsed
+        FreeObj(jBody)
+        Return SendJsonResponse(400, BuildErrorResponse("400", "Corpo JSON invalido."))
+    EndIf
+
+    Try
+        oService := CustomerService():New()
+        jSvcRes  := oService:Update(cCode, cStore, jBody)
+        nStatus  := jSvcRes["statusCode"]
+
+        If jSvcRes["success"]
+            oWorkflow := CustomerWorkflow():New()
+            jWfRes    := oWorkflow:SendNotification("ALTERACAO", jSvcRes["data"])
+
+            jResp             := jSvcRes["data"]
+            jResp["workflow"] := jWfRes
+            cRespBody         := jResp:toJson()
+        Else
+            cRespBody := BuildErrorResponse(cValToChar(nStatus), jSvcRes["message"])
+        EndIf
+    Catch oError
+        FWLogMsg("ERROR", , "FAPISA1CTL", "updateCustomer", , "01", AllTrim(cValToChar(oError:Description)), 0, 0, {})
+        nStatus   := 500
+        cRespBody := BuildErrorResponse("500", "Erro interno ao atualizar cliente.")
+    EndTry
+
+    If ValType(oWorkflow) == "O"
+        oWorkflow:Destroy()
+    EndIf
+
+    If ValType(oService) == "O"
+        oService:Destroy()
+    EndIf
+
+    If ValType(jWfRes) == "J"
+        FreeObj(jWfRes)
+    EndIf
+
+    If ValType(jSvcRes) == "J"
+        FreeObj(jSvcRes)
+    EndIf
+
+    FreeObj(jBody)
+Return SendJsonResponse(nStatus, cRespBody)
+
+/*/{Protheus.doc} deleteCustomer
+Endpoint REST DELETE /api/v1/customers/:code/:store — Exclui cliente da SA1 e dispara workflow HTML5/CSS por e-mail.
+@type user function
+@author Especialista AdvPL/TLPP
+@since 10/12/2026
+@version 12.1.2410
+@return logical, Retorno do envio de resposta HTTP via oRest:setStatusResponse()
+@table SA1
+/*/
+@Delete(endpoint="/api/v1/customers/:code/:store", description="Exclui cliente (SA1) e dispara workflow HTML5 por e-mail")
+User Function deleteCustomer() as Logical
+    Local jParams   := oRest:getPathParamsRequest() as Json
+    Local cCode     := ExtractPathParam(jParams, "code") as Character
+    Local cStore    := ExtractPathParam(jParams, "store") as Character
+    Local oService  := Nil as Object
+    Local oWorkflow := Nil as Object
+    Local jSvcRes   := Nil as Json
+    Local jWfRes    := Nil as Json
+    Local cRespBody := "" as Character
+    Local nStatus   := 204 as Numeric
+    Local lDeleted  := .F. as Logical
+    Local oError    := Nil as Object
+
+    If Empty(cCode) .Or. Empty(cStore)
+        Return SendJsonResponse(400, BuildErrorResponse("400", "Parametros de rota 'code' e 'store' sao obrigatorios."))
+    EndIf
+
+    Try
+        oService := CustomerService():New()
+        jSvcRes  := oService:Delete(cCode, cStore)
+        nStatus  := jSvcRes["statusCode"]
+
+        If jSvcRes["success"]
+            lDeleted  := .T.
+            oWorkflow := CustomerWorkflow():New()
+            jWfRes    := oWorkflow:SendNotification("EXCLUSAO", jSvcRes["data"])
+        Else
+            cRespBody := BuildErrorResponse(cValToChar(nStatus), jSvcRes["message"])
+        EndIf
+    Catch oError
+        FWLogMsg("ERROR", , "FAPISA1CTL", "deleteCustomer", , "01", AllTrim(cValToChar(oError:Description)), 0, 0, {})
+        nStatus   := 500
+        cRespBody := BuildErrorResponse("500", "Erro interno ao excluir cliente.")
+    EndTry
+
+    If ValType(oWorkflow) == "O"
+        oWorkflow:Destroy()
+    EndIf
+
+    If ValType(oService) == "O"
+        oService:Destroy()
+    EndIf
+
+    If ValType(jWfRes) == "J"
+        FreeObj(jWfRes)
+    EndIf
+
+    If ValType(jSvcRes) == "J"
+        FreeObj(jSvcRes)
+    EndIf
+
+    If lDeleted
+        Return oRest:setStatusResponse(204)
+    EndIf
+Return SendJsonResponse(nStatus, cRespBody)
+
+/*/{Protheus.doc} ExtractPathParam
+Extrai com segurança um parâmetro de rota (path param) do objeto Json retornado por oRest:getPathParamsRequest().
+@type function
+@author Especialista AdvPL/TLPP
+@since 10/12/2026
+@param jParams, json, Objeto Json com os parâmetros de rota
+@param cParamName, character, Nome do parâmetro de rota
+@return character, Valor do parâmetro ou string vazia
+/*/
+Static Function ExtractPathParam(jParams as Json, cParamName as Character) as Character
+    Local xValue := Nil as Variant
+
+    If ValType(jParams) <> "J"
+        Return ""
+    EndIf
+
+    xValue := jParams[cParamName]
+    If ValType(xValue) == "U"
+        Return ""
+    EndIf
+Return AllTrim(cValToChar(xValue))
+
+/*/{Protheus.doc} SendJsonResponse
+Configura o cabeçalho Content-Type JSON e envia a resposta HTTP via oRest.
+@type function
+@author Especialista AdvPL/TLPP
+@since 10/12/2026
+@param nStatusCode, numeric, Código de status HTTP
+@param cJsonBody, character, Corpo JSON da resposta
+@return logical, Retorno de oRest:setStatusResponse()
+/*/
+Static Function SendJsonResponse(nStatusCode as Numeric, cJsonBody as Character) as Logical
+    Local xUtf8Body := Nil as Variant
+    Local cOutBody  := cJsonBody as Character
+
+    If !Empty(cJsonBody)
+        xUtf8Body := EncodeUTF8(cJsonBody)
+        If ValType(xUtf8Body) == "C" .And. !Empty(xUtf8Body)
+            cOutBody := xUtf8Body
+        EndIf
+    EndIf
+
+    oRest:setKeyHeaderResponse("Content-Type", "application/json; charset=utf-8")
+Return oRest:setStatusResponse(nStatusCode, cOutBody)
+
+/*/{Protheus.doc} BuildErrorResponse
+Constrói um payload de erro JSON seguindo o padrão TOTVS TTALK.
+@type function
+@author Especialista AdvPL/TLPP
+@since 10/12/2026
+@param cCode, character, Código HTTP do erro
+@param cMessage, character, Mensagem descritiva do erro
+@return character, String JSON no formato TTALK
+/*/
+Static Function BuildErrorResponse(cCode as Character, cMessage as Character) as Character
+    Local jError := JsonObject():New() as Json
+    Local cJson  := "" as Character
+
+    jError["code"]            := cCode
+    jError["message"]         := cMessage
+    jError["detailedMessage"] := cMessage
+    cJson                     := jError:toJson()
+
+    FreeObj(jError)
+Return cJson
+
+/*/{Protheus.doc} BuildValidationErrorResponse
+Constrói um payload de erro de validação (HTTP 400) no padrão TOTVS TTALK com a lista de detalhes.
+@type function
+@author Especialista AdvPL/TLPP
+@since 10/12/2026
+@param aErrors, array, Lista de mensagens de erro de validação
+@return character, String JSON no formato TTALK
+/*/
+Static Function BuildValidationErrorResponse(aErrors as Array) as Character
+    Local jResp    := JsonObject():New() as Json
+    Local aDetails := {} as Array
+    Local jItem    := Nil as Json
+    Local nIndex   := 0 as Numeric
+    Local cJson    := "" as Character
+
+    jResp["code"]    := "400"
+    jResp["message"] := "Falha na validacao dos dados enviados."
+
+    For nIndex := 1 To Len(aErrors)
+        jItem            := JsonObject():New()
+        jItem["code"]    := "400"
+        jItem["message"] := aErrors[nIndex]
+        aAdd(aDetails, jItem)
+    Next nIndex
+
+    jResp["details"] := aDetails
+    cJson            := jResp:toJson()
+
+    FreeObj(jResp)
+Return cJson

@@ -1,0 +1,689 @@
+#include "tlpp-core.th"
+#include "totvs.ch"
+#include "fwmvcdef.ch"
+
+Namespace custom.api.clientes
+
+/*/{Protheus.doc} CustomerService
+Camada de serviço responsável pelas operações CRUD de clientes (SA1) utilizando FWExecStatement e modelo MVC CRMA980.
+@type class
+@author Especialista AdvPL/TLPP
+@since 10/12/2026
+@version 12.1.2410
+@table SA1
+/*/
+Class CustomerService
+    Public Method New() as Object
+    Public Method List(nPage as Numeric, nPageSize as Numeric, cSearch as Character) as Json
+    Public Method GetByKey(cCode as Character, cStore as Character) as Json
+    Public Method Create(jPayload as Json) as Json
+    Public Method Update(cCode as Character, cStore as Character, jPayload as Json) as Json
+    Public Method Delete(cCode as Character, cStore as Character) as Json
+    Public Method Destroy()
+
+    Private Method ValidateCreatePayload(jPayload as Json) as Array
+    Private Method ApplyPayloadToModel(oModel as Object, jPayload as Json) as Logical
+    Private Method BuildCustomerJson(cAlias as Character) as Json
+    Private Method ExtractModelError(oModel as Object) as Character
+    Private Method GetJsonString(jSource as Json, cKey as Character) as Character
+    Private Method HasJsonKey(jSource as Json, cKey as Character) as Logical
+    Private Method SafeFieldSize(cFieldName as Character, nDefault as Numeric) as Numeric
+    Private Method BuildServiceResult(lSuccess as Logical, nStatusCode as Numeric, cMessage as Character, jData as Json, aErrors as Array) as Json
+EndClass
+
+/*/{Protheus.doc} CustomerService::New
+Construtor da classe CustomerService.
+@type method
+@author Especialista AdvPL/TLPP
+@since 10/12/2026
+@return object, Instância de CustomerService
+/*/
+Method New() as Object Class CustomerService
+Return Self
+
+/*/{Protheus.doc} CustomerService::List
+Lista clientes ativos da tabela SA1 com paginação TTALK e filtro opcional por código, razão social ou CPF/CNPJ.
+@type method
+@author Especialista AdvPL/TLPP
+@since 10/12/2026
+@param nPage, numeric, Número da página (base 1)
+@param nPageSize, numeric, Quantidade de registros por página (entre 1 e 100)
+@param cSearch, character, Termo de busca opcional (código, nome ou CPF/CNPJ)
+@return json, Estrutura TTALK {"hasNext": logical, "items": array, "remainingRecords": numeric}
+@table SA1
+/*/
+Method List(nPage as Numeric, nPageSize as Numeric, cSearch as Character) as Json Class CustomerService
+    Local jResponse    := JsonObject():New() as Json
+    Local aItems       := {} as Array
+    Local cWhere       := "" as Character
+    Local cCountQuery  := "" as Character
+    Local cListQuery   := "" as Character
+    Local cSearchLike  := "" as Character
+    Local cBranchSA1   := FWxFilial("SA1") as Character
+    Local oCountStmt   := Nil as Object
+    Local oListStmt    := Nil as Object
+    Local cAliasQry    := "" as Character
+    Local nTotal       := 0 as Numeric
+    Local nOffset      := 0 as Numeric
+    Local nCurrentRow  := 0 as Numeric
+    Local nCollected   := 0 as Numeric
+    Local nSafePage    := nPage as Numeric
+    Local nSafeSize    := nPageSize as Numeric
+    Local jResult      := Nil as Json
+    Local lFailed      := .F. as Logical
+    Local oError       := Nil as Object
+
+    If nSafePage < 1
+        nSafePage := 1
+    EndIf
+
+    nSafeSize := Min(Max(nSafeSize, 1), 100)
+    nOffset   := (nSafePage - 1) * nSafeSize
+
+    cWhere := "FROM " + RetSQLName("SA1") + " SA1 "
+    cWhere += "WHERE SA1.D_E_L_E_T_ = ? "
+    cWhere += "  AND SA1.A1_FILIAL = ? "
+
+    If !Empty(cSearch)
+        cSearchLike := "%" + Upper(AllTrim(cSearch)) + "%"
+        cWhere += "  AND (UPPER(SA1.A1_NOME) LIKE ? "
+        cWhere += "   OR  UPPER(SA1.A1_COD) LIKE ? "
+        cWhere += "   OR  UPPER(SA1.A1_CGC) LIKE ?) "
+    EndIf
+
+    cCountQuery := "SELECT COUNT(*) AS TOTAL " + cWhere
+
+    cListQuery := "SELECT SA1.A1_COD, SA1.A1_LOJA, SA1.A1_NOME, SA1.A1_NREDUZ, "
+    cListQuery += "       SA1.A1_TIPO, SA1.A1_PESSOA, SA1.A1_CGC, SA1.A1_END, "
+    cListQuery += "       SA1.A1_BAIRRO, SA1.A1_EST, SA1.A1_MUN, SA1.A1_CEP, "
+    cListQuery += "       SA1.A1_TEL, SA1.A1_MAIL "
+    cListQuery += cWhere
+    cListQuery += "ORDER BY SA1.A1_COD, SA1.A1_LOJA "
+
+    Try
+        oCountStmt := FWExecStatement():New(ChangeQuery(cCountQuery))
+        oCountStmt:SetString(1, " ")
+        oCountStmt:SetString(2, cBranchSA1)
+        If !Empty(cSearchLike)
+            oCountStmt:SetString(3, cSearchLike)
+            oCountStmt:SetString(4, cSearchLike)
+            oCountStmt:SetString(5, cSearchLike)
+        EndIf
+
+        nTotal := oCountStmt:ExecScalar("TOTAL")
+
+        If nTotal > 0 .And. nOffset < nTotal
+            oListStmt := FWExecStatement():New(ChangeQuery(cListQuery))
+            oListStmt:SetString(1, " ")
+            oListStmt:SetString(2, cBranchSA1)
+            If !Empty(cSearchLike)
+                oListStmt:SetString(3, cSearchLike)
+                oListStmt:SetString(4, cSearchLike)
+                oListStmt:SetString(5, cSearchLike)
+            EndIf
+
+            cAliasQry := oListStmt:OpenAlias(GetNextAlias())
+
+            While !(cAliasQry)->(Eof()) .And. nCollected < nSafeSize
+                nCurrentRow++
+                If nCurrentRow > nOffset
+                    aAdd(aItems, ::BuildCustomerJson(cAliasQry))
+                    nCollected++
+                EndIf
+                (cAliasQry)->(DbSkip())
+            EndDo
+
+            If Select(cAliasQry) > 0
+                (cAliasQry)->(DbCloseArea())
+            EndIf
+        EndIf
+    Catch oError
+        lFailed := .T.
+        FWLogMsg("ERROR", , "FAPISA1SRV", FunName(), , "01", "Excecao ao listar SA1: " + AllTrim(cValToChar(oError:Description)), 0, 0, {})
+        If !Empty(cAliasQry) .And. Select(cAliasQry) > 0
+            (cAliasQry)->(DbCloseArea())
+        EndIf
+    EndTry
+
+    If ValType(oCountStmt) == "O"
+        oCountStmt:Destroy()
+    EndIf
+
+    If ValType(oListStmt) == "O"
+        oListStmt:Destroy()
+    EndIf
+
+    If lFailed
+        FreeObj(jResponse)
+        Return ::BuildServiceResult(.F., 500, "Erro interno ao consultar clientes.", Nil, {})
+    EndIf
+
+    jResponse["hasNext"]          := (nSafePage * nSafeSize) < nTotal
+    jResponse["items"]            := aItems
+    jResponse["remainingRecords"] := Max(nTotal - (nSafePage * nSafeSize), 0)
+    jResult := ::BuildServiceResult(.T., 200, "OK", jResponse, {})
+Return jResult
+
+/*/{Protheus.doc} CustomerService::GetByKey
+Consulta um cliente específico na tabela SA1 pela chave A1_COD + A1_LOJA.
+@type method
+@author Especialista AdvPL/TLPP
+@since 10/12/2026
+@param cCode, character, Código do cliente (A1_COD)
+@param cStore, character, Loja do cliente (A1_LOJA)
+@return json, Dados do cliente ou Nil caso não encontrado
+@table SA1
+/*/
+Method GetByKey(cCode as Character, cStore as Character) as Json Class CustomerService
+    Local aArea     := FWGetArea() as Array
+    Local cSeekKey  := "" as Character
+    Local jCustomer := Nil as Json
+
+    cSeekKey := FWxFilial("SA1")
+    cSeekKey += PadR(AllTrim(cCode), ::SafeFieldSize("A1_COD", 6))
+    cSeekKey += PadR(AllTrim(cStore), ::SafeFieldSize("A1_LOJA", 2))
+
+    DbSelectArea("SA1")
+    SA1->(DbSetOrder(1))
+
+    If SA1->(DbSeek(cSeekKey))
+        jCustomer := ::BuildCustomerJson("SA1")
+    EndIf
+
+    FWRestArea(aArea)
+Return jCustomer
+
+/*/{Protheus.doc} CustomerService::Create
+Inclui um novo cliente na tabela SA1 utilizando o modelo MVC CRMA980.
+@type method
+@author Especialista AdvPL/TLPP
+@since 10/12/2026
+@param jPayload, json, Payload JSON com os dados cadastrais do cliente
+@return json, Envelope de resultado do serviço contendo status HTTP, mensagem e dados gravados
+@table SA1
+/*/
+Method Create(jPayload as Json) as Json Class CustomerService
+    Local aArea      := FWGetArea() as Array
+    Local aErrors    := {} as Array
+    Local oModel     := Nil as Object
+    Local cCode      := "" as Character
+    Local cStore     := "" as Character
+    Local lAutoCode  := .F. as Logical
+    Local lCommitted := .F. as Logical
+    Local cErrMsg    := "" as Character
+    Local jCustomer  := Nil as Json
+    Local jResult    := Nil as Json
+    Local oError     := Nil as Object
+
+    aErrors := ::ValidateCreatePayload(jPayload)
+    If Len(aErrors) > 0
+        FWRestArea(aArea)
+        Return ::BuildServiceResult(.F., 400, "Falha de validacao nos dados do cliente.", Nil, aErrors)
+    EndIf
+
+    cCode  := ::GetJsonString(jPayload, "code")
+    cStore := ::GetJsonString(jPayload, "store")
+    If Empty(cStore)
+        cStore := PadL("1", ::SafeFieldSize("A1_LOJA", 2), "0")
+    EndIf
+
+    Try
+        oModel := FWLoadModel("CRMA980")
+        If ValType(oModel) <> "O"
+            FWRestArea(aArea)
+            Return ::BuildServiceResult(.F., 500, "Nao foi possivel carregar o modelo MVC CRMA980.", Nil, {})
+        EndIf
+
+        oModel:SetOperation(MODEL_OPERATION_INSERT)
+        If !oModel:Activate()
+            cErrMsg := ::ExtractModelError(oModel)
+            oModel:Destroy()
+            FWRestArea(aArea)
+            Return ::BuildServiceResult(.F., 500, "Falha ao ativar modelo CRMA980: " + cErrMsg, Nil, {})
+        EndIf
+
+        If Empty(cCode)
+            cCode     := GetSXENum("SA1", "A1_COD")
+            lAutoCode := .T.
+        EndIf
+
+        oModel:SetValue("SA1MASTER", "A1_COD",  PadR(cCode,  ::SafeFieldSize("A1_COD", 6)))
+        oModel:SetValue("SA1MASTER", "A1_LOJA", PadR(cStore, ::SafeFieldSize("A1_LOJA", 2)))
+
+        If ::ApplyPayloadToModel(oModel, jPayload)
+            If oModel:VldData() .And. oModel:CommitData()
+                lCommitted := .T.
+                If lAutoCode
+                    ConfirmSX8()
+                EndIf
+            Else
+                cErrMsg := ::ExtractModelError(oModel)
+            EndIf
+        Else
+            cErrMsg := ::ExtractModelError(oModel)
+        EndIf
+
+        If !lCommitted .And. lAutoCode
+            RollBackSX8()
+        EndIf
+
+        oModel:DeActivate()
+        oModel:Destroy()
+        oModel := Nil
+    Catch oError
+        If lAutoCode
+            RollBackSX8()
+        EndIf
+        If ValType(oModel) == "O"
+            oModel:DeActivate()
+            oModel:Destroy()
+        EndIf
+        FWRestArea(aArea)
+        FWLogMsg("ERROR", , "FAPISA1SRV", FunName(), , "01", "Excecao ao incluir SA1: " + AllTrim(cValToChar(oError:Description)), 0, 0, {})
+        Return ::BuildServiceResult(.F., 500, "Erro interno ao incluir cliente.", Nil, {})
+    EndTry
+
+    If lCommitted
+        jCustomer := ::GetByKey(cCode, cStore)
+        jResult   := ::BuildServiceResult(.T., 201, "Cliente incluido com sucesso.", jCustomer, {})
+    Else
+        If Empty(cErrMsg)
+            cErrMsg := "Nao foi possivel validar ou gravar o cadastro de cliente."
+        EndIf
+        jResult := ::BuildServiceResult(.F., 400, cErrMsg, Nil, {})
+    EndIf
+
+    FWRestArea(aArea)
+Return jResult
+
+/*/{Protheus.doc} CustomerService::Update
+Atualiza os dados de um cliente existente na tabela SA1 utilizando o modelo MVC CRMA980.
+@type method
+@author Especialista AdvPL/TLPP
+@since 10/12/2026
+@param cCode, character, Código do cliente (A1_COD)
+@param cStore, character, Loja do cliente (A1_LOJA)
+@param jPayload, json, Payload JSON com os campos a atualizar
+@return json, Envelope de resultado do serviço contendo status HTTP, mensagem e cliente atualizado
+@table SA1
+/*/
+Method Update(cCode as Character, cStore as Character, jPayload as Json) as Json Class CustomerService
+    Local aArea      := FWGetArea() as Array
+    Local cSeekKey   := "" as Character
+    Local oModel     := Nil as Object
+    Local lCommitted := .F. as Logical
+    Local cErrMsg    := "" as Character
+    Local jCustomer  := Nil as Json
+    Local jResult    := Nil as Json
+    Local oError     := Nil as Object
+
+    cSeekKey := FWxFilial("SA1")
+    cSeekKey += PadR(AllTrim(cCode), ::SafeFieldSize("A1_COD", 6))
+    cSeekKey += PadR(AllTrim(cStore), ::SafeFieldSize("A1_LOJA", 2))
+
+    DbSelectArea("SA1")
+    SA1->(DbSetOrder(1))
+
+    If !SA1->(DbSeek(cSeekKey))
+        FWRestArea(aArea)
+        Return ::BuildServiceResult(.F., 404, "Cliente nao encontrado para codigo/loja informados.", Nil, {})
+    EndIf
+
+    Try
+        oModel := FWLoadModel("CRMA980")
+        If ValType(oModel) <> "O"
+            FWRestArea(aArea)
+            Return ::BuildServiceResult(.F., 500, "Nao foi possivel carregar o modelo MVC CRMA980.", Nil, {})
+        EndIf
+
+        oModel:SetOperation(MODEL_OPERATION_UPDATE)
+        If !oModel:Activate()
+            cErrMsg := ::ExtractModelError(oModel)
+            oModel:Destroy()
+            FWRestArea(aArea)
+            Return ::BuildServiceResult(.F., 500, "Falha ao ativar modelo CRMA980: " + cErrMsg, Nil, {})
+        EndIf
+
+        If ::ApplyPayloadToModel(oModel, jPayload)
+            If oModel:VldData() .And. oModel:CommitData()
+                lCommitted := .T.
+            Else
+                cErrMsg := ::ExtractModelError(oModel)
+            EndIf
+        Else
+            cErrMsg := ::ExtractModelError(oModel)
+        EndIf
+
+        oModel:DeActivate()
+        oModel:Destroy()
+        oModel := Nil
+    Catch oError
+        If ValType(oModel) == "O"
+            oModel:DeActivate()
+            oModel:Destroy()
+        EndIf
+        FWRestArea(aArea)
+        FWLogMsg("ERROR", , "FAPISA1SRV", FunName(), , "01", "Excecao ao alterar SA1: " + AllTrim(cValToChar(oError:Description)), 0, 0, {})
+        Return ::BuildServiceResult(.F., 500, "Erro interno ao atualizar cliente.", Nil, {})
+    EndTry
+
+    If lCommitted
+        jCustomer := ::GetByKey(cCode, cStore)
+        jResult   := ::BuildServiceResult(.T., 200, "Cliente atualizado com sucesso.", jCustomer, {})
+    Else
+        If Empty(cErrMsg)
+            cErrMsg := "Nao foi possivel validar ou atualizar o cadastro de cliente."
+        EndIf
+        jResult := ::BuildServiceResult(.F., 400, cErrMsg, Nil, {})
+    EndIf
+
+    FWRestArea(aArea)
+Return jResult
+
+/*/{Protheus.doc} CustomerService::Delete
+Exclui um cliente existente na tabela SA1 utilizando o modelo MVC CRMA980 e retorna snapshot dos dados para notificação.
+@type method
+@author Especialista AdvPL/TLPP
+@since 10/12/2026
+@param cCode, character, Código do cliente (A1_COD)
+@param cStore, character, Loja do cliente (A1_LOJA)
+@return json, Envelope de resultado do serviço contendo snapshot do cliente excluído
+@table SA1
+/*/
+Method Delete(cCode as Character, cStore as Character) as Json Class CustomerService
+    Local aArea      := FWGetArea() as Array
+    Local cSeekKey   := "" as Character
+    Local oModel     := Nil as Object
+    Local lCommitted := .F. as Logical
+    Local cErrMsg    := "" as Character
+    Local jSnapshot  := Nil as Json
+    Local jResult    := Nil as Json
+    Local oError     := Nil as Object
+
+    cSeekKey := FWxFilial("SA1")
+    cSeekKey += PadR(AllTrim(cCode), ::SafeFieldSize("A1_COD", 6))
+    cSeekKey += PadR(AllTrim(cStore), ::SafeFieldSize("A1_LOJA", 2))
+
+    DbSelectArea("SA1")
+    SA1->(DbSetOrder(1))
+
+    If !SA1->(DbSeek(cSeekKey))
+        FWRestArea(aArea)
+        Return ::BuildServiceResult(.F., 404, "Cliente nao encontrado para codigo/loja informados.", Nil, {})
+    EndIf
+
+    // Captura os dados antes da exclusão para permitir o envio do workflow (A1_MAIL)
+    jSnapshot := ::BuildCustomerJson("SA1")
+
+    Try
+        oModel := FWLoadModel("CRMA980")
+        If ValType(oModel) <> "O"
+            FWRestArea(aArea)
+            Return ::BuildServiceResult(.F., 500, "Nao foi possivel carregar o modelo MVC CRMA980.", Nil, {})
+        EndIf
+
+        oModel:SetOperation(MODEL_OPERATION_DELETE)
+        If !oModel:Activate()
+            cErrMsg := ::ExtractModelError(oModel)
+            oModel:Destroy()
+            FWRestArea(aArea)
+            Return ::BuildServiceResult(.F., 500, "Falha ao ativar modelo CRMA980: " + cErrMsg, Nil, {})
+        EndIf
+
+        If oModel:VldData() .And. oModel:CommitData()
+            lCommitted := .T.
+        Else
+            cErrMsg := ::ExtractModelError(oModel)
+        EndIf
+
+        oModel:DeActivate()
+        oModel:Destroy()
+        oModel := Nil
+    Catch oError
+        If ValType(oModel) == "O"
+            oModel:DeActivate()
+            oModel:Destroy()
+        EndIf
+        FWRestArea(aArea)
+        FWLogMsg("ERROR", , "FAPISA1SRV", FunName(), , "01", "Excecao ao excluir SA1: " + AllTrim(cValToChar(oError:Description)), 0, 0, {})
+        Return ::BuildServiceResult(.F., 500, "Erro interno ao excluir cliente.", Nil, {})
+    EndTry
+
+    If lCommitted
+        jResult := ::BuildServiceResult(.T., 204, "Cliente excluido com sucesso.", jSnapshot, {})
+    Else
+        If Empty(cErrMsg)
+            cErrMsg := "Nao foi possivel excluir o cadastro de cliente."
+        EndIf
+        jResult := ::BuildServiceResult(.F., 400, cErrMsg, Nil, {})
+    EndIf
+
+    FWRestArea(aArea)
+Return jResult
+
+/*/{Protheus.doc} CustomerService::ValidateCreatePayload
+Valida os campos obrigatórios mínimos para inclusão de cliente na SA1.
+@type method
+@author Especialista AdvPL/TLPP
+@since 10/12/2026
+@param jPayload, json, Payload JSON recebido no POST
+@return array, Lista de mensagens de validação encontradas
+/*/
+Method ValidateCreatePayload(jPayload as Json) as Array Class CustomerService
+    Local aErrors := {} as Array
+
+    If Empty(::GetJsonString(jPayload, "name"))
+        aAdd(aErrors, "Campo obrigatorio 'name' (A1_NOME) nao informado.")
+    EndIf
+
+    If Empty(::GetJsonString(jPayload, "shortName"))
+        aAdd(aErrors, "Campo obrigatorio 'shortName' (A1_NREDUZ) nao informado.")
+    EndIf
+
+    If Empty(::GetJsonString(jPayload, "type"))
+        aAdd(aErrors, "Campo obrigatorio 'type' (A1_TIPO) nao informado.")
+    EndIf
+
+    If Empty(::GetJsonString(jPayload, "state"))
+        aAdd(aErrors, "Campo obrigatorio 'state' (A1_EST) nao informado.")
+    EndIf
+
+    If Empty(::GetJsonString(jPayload, "city"))
+        aAdd(aErrors, "Campo obrigatorio 'city' (A1_MUN) nao informado.")
+    EndIf
+Return aErrors
+
+/*/{Protheus.doc} CustomerService::ApplyPayloadToModel
+Mapeia os atributos do JSON recebido para os campos do submodelo SA1MASTER do CRMA980.
+@type method
+@author Especialista AdvPL/TLPP
+@since 10/12/2026
+@param oModel, object, Instância ativa do modelo CRMA980
+@param jPayload, json, Payload JSON com os dados do cliente
+@return logical, .T. se todas as atribuições ao modelo tiveram sucesso
+/*/
+Method ApplyPayloadToModel(oModel as Object, jPayload as Json) as Logical Class CustomerService
+    Local aFieldMap  := {} as Array
+    Local nIndex     := 0 as Numeric
+    Local cJsonKey   := "" as Character
+    Local cFieldName := "" as Character
+    Local cValue     := "" as Character
+    Local lApplied   := .T. as Logical
+
+    aAdd(aFieldMap, {"name",         "A1_NOME"})
+    aAdd(aFieldMap, {"shortName",    "A1_NREDUZ"})
+    aAdd(aFieldMap, {"type",         "A1_TIPO"})
+    aAdd(aFieldMap, {"personType",   "A1_PESSOA"})
+    aAdd(aFieldMap, {"taxId",        "A1_CGC"})
+    aAdd(aFieldMap, {"address",      "A1_END"})
+    aAdd(aFieldMap, {"neighborhood", "A1_BAIRRO"})
+    aAdd(aFieldMap, {"state",        "A1_EST"})
+    aAdd(aFieldMap, {"city",         "A1_MUN"})
+    aAdd(aFieldMap, {"zipCode",      "A1_CEP"})
+    aAdd(aFieldMap, {"phone",        "A1_TEL"})
+    aAdd(aFieldMap, {"email",        "A1_MAIL"})
+
+    For nIndex := 1 To Len(aFieldMap)
+        cJsonKey   := aFieldMap[nIndex][1]
+        cFieldName := aFieldMap[nIndex][2]
+
+        If ::HasJsonKey(jPayload, cJsonKey)
+            cValue := ::GetJsonString(jPayload, cJsonKey)
+            If !oModel:SetValue("SA1MASTER", cFieldName, PadR(cValue, ::SafeFieldSize(cFieldName, Len(cValue))))
+                lApplied := .F.
+                Exit
+            EndIf
+        EndIf
+    Next nIndex
+
+    // Suporte adicional caso o integrador envie diretamente a chave "A1_MAIL" no JSON
+    If lApplied .And. !::HasJsonKey(jPayload, "email") .And. ::HasJsonKey(jPayload, "A1_MAIL")
+        cValue := ::GetJsonString(jPayload, "A1_MAIL")
+        If !oModel:SetValue("SA1MASTER", "A1_MAIL", PadR(cValue, ::SafeFieldSize("A1_MAIL", Len(cValue))))
+            lApplied := .F.
+        EndIf
+    EndIf
+Return lApplied
+
+/*/{Protheus.doc} CustomerService::BuildCustomerJson
+Constrói a representação JSON de um cliente a partir de um alias posicionado (SA1 ou cursor SQL).
+@type method
+@author Especialista AdvPL/TLPP
+@since 10/12/2026
+@param cAlias, character, Alias posicionado contendo os campos da SA1
+@return json, Objeto JSON serializável com os dados do cliente
+/*/
+Method BuildCustomerJson(cAlias as Character) as Json Class CustomerService
+    Local jCustomer := JsonObject():New() as Json
+
+    jCustomer["code"]         := AllTrim((cAlias)->A1_COD)
+    jCustomer["store"]        := AllTrim((cAlias)->A1_LOJA)
+    jCustomer["name"]         := AllTrim((cAlias)->A1_NOME)
+    jCustomer["shortName"]    := AllTrim((cAlias)->A1_NREDUZ)
+    jCustomer["type"]         := AllTrim((cAlias)->A1_TIPO)
+    jCustomer["personType"]   := AllTrim((cAlias)->A1_PESSOA)
+    jCustomer["taxId"]        := AllTrim((cAlias)->A1_CGC)
+    jCustomer["address"]      := AllTrim((cAlias)->A1_END)
+    jCustomer["neighborhood"] := AllTrim((cAlias)->A1_BAIRRO)
+    jCustomer["state"]        := AllTrim((cAlias)->A1_EST)
+    jCustomer["city"]         := AllTrim((cAlias)->A1_MUN)
+    jCustomer["zipCode"]      := AllTrim((cAlias)->A1_CEP)
+    jCustomer["phone"]        := AllTrim((cAlias)->A1_TEL)
+    jCustomer["email"]        := AllTrim((cAlias)->A1_MAIL)
+Return jCustomer
+
+/*/{Protheus.doc} CustomerService::ExtractModelError
+Extrai uma mensagem legível a partir do array de erros retornado por FWFormModel:GetErrorMessage().
+@type method
+@author Especialista AdvPL/TLPP
+@since 10/12/2026
+@param oModel, object, Instância do modelo MVC CRMA980
+@return character, Mensagem consolidada do erro de validação
+/*/
+Method ExtractModelError(oModel as Object) as Character Class CustomerService
+    Local aError   := {} as Array
+    Local cMessage := "" as Character
+
+    If ValType(oModel) == "O"
+        aError := oModel:GetErrorMessage()
+        If ValType(aError) == "A" .And. Len(aError) >= 7
+            cMessage := AllTrim(cValToChar(aError[6]))
+            If !Empty(aError[7])
+                cMessage += " | Solucao: " + AllTrim(cValToChar(aError[7]))
+            EndIf
+            If !Empty(aError[4])
+                cMessage := "[" + AllTrim(cValToChar(aError[4])) + "] " + cMessage
+            EndIf
+        EndIf
+    EndIf
+Return cMessage
+
+/*/{Protheus.doc} CustomerService::GetJsonString
+Extrai uma propriedade textual de um JsonObject com tratamento seguro de Nil.
+@type method
+@author Especialista AdvPL/TLPP
+@since 10/12/2026
+@param jSource, json, Objeto JSON de entrada
+@param cKey, character, Nome da propriedade
+@return character, Valor em string ou vazio
+/*/
+Method GetJsonString(jSource as Json, cKey as Character) as Character Class CustomerService
+    Local xValue := Nil as Variant
+
+    If ValType(jSource) <> "J"
+        Return ""
+    EndIf
+
+    xValue := jSource[cKey]
+    If ValType(xValue) == "U"
+        Return ""
+    EndIf
+Return AllTrim(cValToChar(xValue))
+
+/*/{Protheus.doc} CustomerService::HasJsonKey
+Verifica se determinada chave existe em um JsonObject.
+@type method
+@author Especialista AdvPL/TLPP
+@since 10/12/2026
+@param jSource, json, Objeto JSON de entrada
+@param cKey, character, Nome da propriedade
+@return logical, .T. se a chave existe com valor diferente de Nil
+/*/
+Method HasJsonKey(jSource as Json, cKey as Character) as Logical Class CustomerService
+    Local xValue := Nil as Variant
+
+    If ValType(jSource) <> "J"
+        Return .F.
+    EndIf
+
+    xValue := jSource[cKey]
+Return (ValType(xValue) <> "U")
+
+/*/{Protheus.doc} CustomerService::SafeFieldSize
+Obtém o tamanho do campo no dicionário SX3 via TamSX3() com fallback seguro.
+@type method
+@author Especialista AdvPL/TLPP
+@since 10/12/2026
+@param cFieldName, character, Nome do campo na SA1
+@param nDefault, numeric, Tamanho padrão caso o dicionário não retorne valor
+@return numeric, Tamanho do campo
+/*/
+Method SafeFieldSize(cFieldName as Character, nDefault as Numeric) as Numeric Class CustomerService
+    Local aSize := TamSX3(cFieldName) as Array
+
+    If ValType(aSize) == "A" .And. Len(aSize) >= 1 .And. aSize[1] > 0
+        Return aSize[1]
+    EndIf
+Return nDefault
+
+/*/{Protheus.doc} CustomerService::BuildServiceResult
+Constrói o envelope padronizado de retorno da camada de serviço.
+@type method
+@author Especialista AdvPL/TLPP
+@since 10/12/2026
+@param lSuccess, logical, Indica sucesso da operação
+@param nStatusCode, numeric, Código HTTP correspondente
+@param cMessage, character, Mensagem descritiva do resultado
+@param jData, json, Dados retornados (quando aplicável)
+@param aErrors, array, Lista de erros de validação (quando aplicável)
+@return json, Envelope JSON de resposta interna
+/*/
+Method BuildServiceResult(lSuccess as Logical, nStatusCode as Numeric, cMessage as Character, jData as Json, aErrors as Array) as Json Class CustomerService
+    Local jEnvelope := JsonObject():New() as Json
+
+    jEnvelope["success"]    := lSuccess
+    jEnvelope["statusCode"] := nStatusCode
+    jEnvelope["message"]    := cMessage
+    jEnvelope["data"]       := jData
+    jEnvelope["errors"]     := aErrors
+Return jEnvelope
+
+/*/{Protheus.doc} CustomerService::Destroy
+Libera recursos associados à instância de CustomerService.
+@type method
+@author Especialista AdvPL/TLPP
+@since 10/12/2026
+@return nil, Sem retorno
+/*/
+Method Destroy() Class CustomerService
+Return Nil
